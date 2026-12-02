@@ -221,8 +221,138 @@ class ChunkImportSessionTest extends TestCase
         $this->actingAs($admin, 'admin')
             ->withSession(['import_processed_keys' => ['old_key' => 2]])
             ->get('/input-data')
-            ->assertOk();
+            ->assertOk()
+            ->assertSee('uploadChunkRoute', false)
+            ->assertSee('uploadChunkSizeBytes', false);
 
         $this->assertFalse(session()->has('import_processed_keys'));
+    }
+
+    public function test_chunked_file_upload_reassembles_excel_and_supports_validation_and_import(): void
+    {
+        Storage::fake('local');
+        Fakultas::create(['nama_fakultas' => 'FEB']);
+        $admin = $this->createAdmin();
+
+        $excelFile = $this->createExcelFile([
+            $this->makeRow('1401220101', 'Mahasiswa Chunk 1'),
+            $this->makeRow('1401220102', 'Mahasiswa Chunk 2'),
+            $this->makeRow('1401220103', 'Mahasiswa Chunk 3'),
+        ]);
+
+        $rawBytes = file_get_contents($excelFile->getRealPath());
+        $totalSize = strlen($rawBytes);
+        $partSize = (int) ceil($totalSize / 3);
+        $parts = str_split($rawBytes, max(1, $partSize));
+        $totalChunks = count($parts);
+        $uploadId = 'upl_test_chunk_001';
+
+        $lastResponse = null;
+        foreach ($parts as $index => $chunkData) {
+            $tmpPart = tempnam(sys_get_temp_dir(), 'plps_part_');
+            file_put_contents($tmpPart, $chunkData);
+
+            $uploadedPart = new UploadedFile(
+                $tmpPart,
+                "part_{$index}.bin",
+                'application/octet-stream',
+                null,
+                true
+            );
+
+            $response = $this->actingAs($admin, 'admin')
+                ->post('/input-data/upload-chunk', [
+                    'upload_id' => $uploadId,
+                    'chunk_index' => $index,
+                    'total_chunks' => $totalChunks,
+                    'filename' => 'big_dataset.xlsx',
+                    'total_size' => $totalSize,
+                    'chunk' => $uploadedPart,
+                ]);
+
+            $response->assertOk()->assertJsonPath('success', true);
+
+            if ($index < $totalChunks - 1) {
+                $response->assertJsonPath('completed', false);
+            }
+
+            $lastResponse = $response;
+        }
+
+        $lastResponse->assertOk()
+            ->assertJsonPath('completed', true)
+            ->assertJsonPath('total_rows', 3)
+            ->assertJsonPath('filename', 'big_dataset.xlsx');
+
+        $tempPath = $lastResponse->json('temp_path');
+        Storage::disk('local')->assertExists($tempPath);
+
+        // Validate + import the assembled file via process-chunk
+        $this->actingAs($admin, 'admin')
+            ->postJson('/input-data/process-chunk', [
+                'temp_path' => $tempPath,
+                'mode' => 'validate',
+                'offset' => 2,
+                'limit' => 10,
+            ])
+            ->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('errors', [])
+            ->assertJsonPath('valid_count', 3);
+
+        $this->actingAs($admin, 'admin')
+            ->postJson('/input-data/process-chunk', [
+                'temp_path' => $tempPath,
+                'mode' => 'import',
+                'offset' => 2,
+                'limit' => 10,
+            ])
+            ->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('valid_count', 3);
+
+        $this->assertSame(3, DataPlps::count());
+        Storage::disk('local')->assertMissing($tempPath);
+    }
+
+    public function test_chunked_file_upload_rejects_unsupported_extension_and_missing_chunks(): void
+    {
+        Storage::fake('local');
+        $admin = $this->createAdmin();
+
+        $tmpPart = tempnam(sys_get_temp_dir(), 'plps_part_');
+        file_put_contents($tmpPart, 'dummy content');
+
+        $partFile = new UploadedFile($tmpPart, 'part_0.bin', 'application/octet-stream', null, true);
+
+        // Unsupported extension
+        $this->actingAs($admin, 'admin')
+            ->postJson('/input-data/upload-chunk', [
+                'upload_id' => 'upl_bad_ext_001',
+                'chunk_index' => 0,
+                'total_chunks' => 1,
+                'filename' => 'malicious.exe',
+                'total_size' => 13,
+                'chunk' => $partFile,
+            ])
+            ->assertStatus(422)
+            ->assertJsonPath('success', false);
+
+        // Final chunk sent without chunk 0
+        $tmpPart2 = tempnam(sys_get_temp_dir(), 'plps_part_');
+        file_put_contents($tmpPart2, 'second half');
+        $partFile2 = new UploadedFile($tmpPart2, 'part_1.bin', 'application/octet-stream', null, true);
+
+        $this->actingAs($admin, 'admin')
+            ->postJson('/input-data/upload-chunk', [
+                'upload_id' => 'upl_missing_001',
+                'chunk_index' => 1,
+                'total_chunks' => 2,
+                'filename' => 'incomplete.xlsx',
+                'total_size' => 24,
+                'chunk' => $partFile2,
+            ])
+            ->assertStatus(422)
+            ->assertJsonPath('success', false);
     }
 }

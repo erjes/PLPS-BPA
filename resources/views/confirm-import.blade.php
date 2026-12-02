@@ -194,7 +194,7 @@
     window.ConfirmImportData = {
         tempPath: '{!! session("last_import_path") !!}',
         previewTotalRows: {{ $rowCount ?? 0 }},
-        processChunkRoute: '{{ route("input.process-chunk") }}',
+        processChunkRoute: '{{ route("input.process-chunk", [], false) }}',
         csrfToken: '{{ csrf_token() }}',
         inputDataUrl: '{{ url("/input-data") }}'
     };

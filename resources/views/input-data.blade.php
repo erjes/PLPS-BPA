@@ -127,7 +127,7 @@
         <div class="upload-zone" id="uploadZone">
             <div class="upload-zone-icon"><i class="fas fa-cloud-upload-alt"></i></div>
             <h3>Tarik & Letakkan File Excel Di Sini</h3>
-            <p>Format didukung: .xlsx, .csv</p>
+            <p>Format didukung: .xlsx, .csv (Maks. {{ $uploadConfig['maxFileSizeMb'] ?? 50 }} MB)</p>
             <button type="button" class="upload-zone-btn" onclick="document.getElementById('fileInput').click()">
                 <i class="fas fa-folder-open"></i> Pilih File dari Komputer
             </button>
@@ -220,9 +220,14 @@
 <script>
     window.InputConfig = {
         csrfToken: '{{ csrf_token() }}',
-        uploadRoute: '{{ route("input.upload") }}',
-        processChunkRoute: '{{ route("input.process-chunk") }}',
-        confirmShowRoute: '{{ route("input.confirm.show") }}'
+        uploadRoute: '{{ route("input.upload", [], false) }}',
+        uploadChunkRoute: '{{ route("input.upload-chunk", [], false) }}',
+        processChunkRoute: '{{ route("input.process-chunk", [], false) }}',
+        confirmShowRoute: '{{ route("input.confirm.show", [], false) }}',
+        maxFileSizeBytes: {{ $uploadConfig['maxFileSizeBytes'] ?? (50 * 1024 * 1024) }},
+        maxFileSizeMb: {{ $uploadConfig['maxFileSizeMb'] ?? 50 }},
+        uploadChunkSizeBytes: {{ $uploadConfig['uploadChunkSizeBytes'] ?? (1024 * 1024) }},
+        rowChunkSize: {{ $uploadConfig['rowChunkSize'] ?? 1000 }}
     };
 </script>
 @vite(['resources/js/input.js'])

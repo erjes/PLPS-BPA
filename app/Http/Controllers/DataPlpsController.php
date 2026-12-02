@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Maatwebsite\Excel\Facades\Excel;
 use App\Imports\DataPlpsImport;
 
@@ -584,7 +585,14 @@ class DataPlpsController extends Controller
             ->take(20)
             ->get();
 
-        return view('input-data', compact('histories'));
+        $uploadConfig = [
+            'maxFileSizeBytes' => $this->maxImportFileSizeBytes(),
+            'maxFileSizeMb' => max(1, (int) config('import.max_file_size_mb', 50)),
+            'uploadChunkSizeBytes' => $this->resolveSafeUploadChunkBytes(),
+            'rowChunkSize' => max(100, (int) config('import.row_chunk_size', 1000)),
+        ];
+
+        return view('input-data', compact('histories', 'uploadConfig'));
     }
 
     /**
@@ -594,12 +602,14 @@ class DataPlpsController extends Controller
      */
     public function validateImport(Request $request)
     {
+        $this->configureImportRuntime();
+
         if (!$request->hasFile('file') || !$request->file('file')->isValid()) {
             return back()->with('error', 'File tidak ditemukan atau ukuran file melebihi batas upload maksimal server (upload_max_filesize di php.ini).');
         }
 
         $request->validate([
-            'file' => 'required|file|max:10240'
+            'file' => 'required|file|max:' . $this->maxImportFileSizeKb()
         ]);
 
         $extension = $request->file('file')->getClientOriginalExtension();
@@ -638,10 +648,12 @@ class DataPlpsController extends Controller
     }
 
     /**
-     * AJAX Step 1: Upload and save spreadsheet temporarily, return row count.
+     * AJAX Step 1 (legacy / single-request): Upload and save spreadsheet temporarily, return row count.
      */
     public function uploadTempFile(Request $request)
     {
+        $this->configureImportRuntime();
+
         if (!$request->hasFile('file') || !$request->file('file')->isValid()) {
             return response()->json([
                 'success' => false,
@@ -650,7 +662,7 @@ class DataPlpsController extends Controller
         }
 
         $request->validate([
-            'file' => 'required|file|max:10240'
+            'file' => 'required|file|max:' . $this->maxImportFileSizeKb()
         ]);
 
         $extension = $request->file('file')->getClientOriginalExtension();
@@ -664,24 +676,174 @@ class DataPlpsController extends Controller
         $originalName = $request->file('file')->getClientOriginalName();
         $storedPath = $request->file('file')->store('temp-imports');
 
-        $fullPath = \Illuminate\Support\Facades\Storage::path($storedPath);
+        return $this->finalizeUploadedImport($storedPath, $originalName);
+    }
+
+    /**
+     * AJAX Step 1 (chunked): Receive a small binary chunk of the spreadsheet and assemble on final chunk.
+     * Bypasses PHP upload_max_filesize / post_max_size limits on any server configuration.
+     */
+    public function uploadChunk(Request $request)
+    {
+        $this->configureImportRuntime();
+
+        if (!$request->hasFile('chunk') || !$request->file('chunk')->isValid()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Potongan berkas gagal diunggah ke server. Silakan coba lagi.'
+            ], 422);
+        }
+
+        $maxFileBytes = $this->maxImportFileSizeBytes();
+
+        $validated = $request->validate([
+            'upload_id' => ['required', 'string', 'regex:/^[a-zA-Z0-9_-]{8,64}$/'],
+            'chunk_index' => 'required|integer|min:0',
+            'total_chunks' => 'required|integer|min:1|max:2000',
+            'filename' => 'required|string|max:255',
+            'total_size' => 'required|integer|min:1|max:' . $maxFileBytes,
+            'chunk' => 'required|file',
+        ]);
+
+        $chunkIndex = (int) $validated['chunk_index'];
+        $totalChunks = (int) $validated['total_chunks'];
+        $originalName = basename($validated['filename']);
+        $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+
+        if ($chunkIndex >= $totalChunks) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Indeks potongan berkas tidak valid.'
+            ], 422);
+        }
+
+        if (!in_array($extension, ['xlsx', 'csv'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Format file tidak didukung. Harus berupa .xlsx atau .csv'
+            ], 422);
+        }
+
+        $ownerScope = (string) (Auth::guard('admin')->id() ?? session()->getId());
+        $uploadKey = hash('sha256', $ownerScope . '|' . $validated['upload_id']);
+        $chunkDir = 'temp-imports/chunks/' . $uploadKey;
+
+        if ($chunkIndex === 0) {
+            Storage::deleteDirectory($chunkDir);
+        }
+
+        Storage::makeDirectory($chunkDir);
+        Storage::putFileAs($chunkDir, $request->file('chunk'), "chunk_{$chunkIndex}.part");
+
+        if ($chunkIndex < $totalChunks - 1) {
+            return response()->json([
+                'success' => true,
+                'completed' => false,
+                'chunk_index' => $chunkIndex,
+            ]);
+        }
+
+        // Verify all chunks exist before assembling
+        for ($i = 0; $i < $totalChunks; $i++) {
+            if (!Storage::exists("{$chunkDir}/chunk_{$i}.part")) {
+                Storage::deleteDirectory($chunkDir);
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Potongan berkas tidak lengkap. Silakan unggah ulang.'
+                ], 422);
+            }
+        }
+
+        Storage::makeDirectory('temp-imports');
+        $storedPath = 'temp-imports/' . Str::random(40) . '.' . $extension;
+        $finalFullPath = Storage::path($storedPath);
+
+        $out = @fopen($finalFullPath, 'wb');
+        if ($out === false) {
+            Storage::deleteDirectory($chunkDir);
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal membuat berkas sementara di server.'
+            ], 500);
+        }
+
+        $writtenBytes = 0;
+        try {
+            for ($i = 0; $i < $totalChunks; $i++) {
+                $partFullPath = Storage::path("{$chunkDir}/chunk_{$i}.part");
+                $in = @fopen($partFullPath, 'rb');
+                if ($in === false) {
+                    throw new \RuntimeException("Gagal membaca potongan ke-{$i}.");
+                }
+
+                try {
+                    $copied = stream_copy_to_stream($in, $out);
+                    if ($copied === false) {
+                        throw new \RuntimeException("Gagal menggabungkan potongan ke-{$i}.");
+                    }
+                    $writtenBytes += $copied;
+                    if ($writtenBytes > $maxFileBytes) {
+                        throw new \OverflowException('Ukuran total berkas melebihi batas maksimal yang diizinkan.');
+                    }
+                } finally {
+                    fclose($in);
+                }
+            }
+        } catch (\OverflowException $e) {
+            fclose($out);
+            $out = null;
+            Storage::delete($storedPath);
+            Storage::deleteDirectory($chunkDir);
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage()
+            ], 422);
+        } catch (\Throwable $e) {
+            fclose($out);
+            $out = null;
+            Storage::delete($storedPath);
+            Storage::deleteDirectory($chunkDir);
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menggabungkan berkas: ' . $e->getMessage()
+            ], 500);
+        } finally {
+            if (is_resource($out)) {
+                fclose($out);
+            }
+        }
+
+        Storage::deleteDirectory($chunkDir);
+
+        return $this->finalizeUploadedImport($storedPath, $originalName, true);
+    }
+
+    /**
+     * Finalize a newly stored import file: inspect row count, clean up old temp files, and update session.
+     */
+    private function finalizeUploadedImport(string $storedPath, string $originalName, bool $includeCompletedFlag = false)
+    {
+        $fullPath = Storage::path($storedPath);
 
         try {
             // Read total row count using PhpSpreadsheet listWorksheetInfo (ultra-lightweight, does not load cells)
             $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
             $info = $reader->listWorksheetInfo($fullPath);
-            
+
             $highestRow = 0;
             if (!empty($info) && isset($info[0]['totalRows'])) {
                 $highestRow = $info[0]['totalRows'];
             }
-            
+
             $totalRows = max(0, $highestRow - 1); // Row 1 is header
 
-            // Clean up any previous processed keys file
+            // Clean up any previous temp import file and processed keys file
             $previousTempPath = session('last_import_path');
             if ($previousTempPath && $previousTempPath !== $storedPath) {
                 $this->deleteProcessedKeys($previousTempPath);
+                if (Storage::exists($previousTempPath)) {
+                    Storage::delete($previousTempPath);
+                }
             }
 
             // Save metadata to session
@@ -695,13 +857,23 @@ class DataPlpsController extends Controller
             session()->forget(['import_processed_keys', 'import_valid_row_count']);
             $this->deleteProcessedKeys($storedPath);
 
-            return response()->json([
+            $payload = [
                 'success' => true,
                 'temp_path' => $storedPath,
                 'total_rows' => $totalRows,
-                'filename' => $originalName
-            ]);
-        } catch (\Exception $e) {
+                'filename' => $originalName,
+            ];
+
+            if ($includeCompletedFlag) {
+                $payload['completed'] = true;
+            }
+
+            return response()->json($payload);
+        } catch (\Throwable $e) {
+            if (Storage::exists($storedPath)) {
+                Storage::delete($storedPath);
+            }
+
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal membaca berkas: ' . $e->getMessage()
@@ -714,6 +886,8 @@ class DataPlpsController extends Controller
      */
     public function processChunk(Request $request)
     {
+        $this->configureImportRuntime();
+
         $request->validate([
             'temp_path' => 'required|string',
             'mode' => 'required|in:validate,import',
@@ -869,6 +1043,7 @@ class DataPlpsController extends Controller
      */
     public function showConfirmImport()
     {
+        $this->configureImportRuntime();
         session()->forget('import_processed_keys');
 
         $rowCount = session('import_row_count', 0);
@@ -936,6 +1111,8 @@ class DataPlpsController extends Controller
      */
     public function confirmImport(Request $request)
     {
+        $this->configureImportRuntime();
+
         $storedPath = session('last_import_path');
         $originalName = session('last_import_filename', 'file.xlsx');
 
@@ -967,6 +1144,94 @@ class DataPlpsController extends Controller
         } catch (\Exception $e) {
             return redirect('/input-data')->with('error', 'Gagal menyimpan data: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Raise PHP memory & execution limits for large Excel imports when allowed by the runtime.
+     */
+    private function configureImportRuntime(): void
+    {
+        $memoryLimit = config('import.memory_limit', '512M');
+        if (is_string($memoryLimit) && $memoryLimit !== '') {
+            @ini_set('memory_limit', $memoryLimit);
+        }
+
+        $maxExecutionTime = (int) config('import.max_execution_time', 300);
+        if ($maxExecutionTime >= 0) {
+            @set_time_limit($maxExecutionTime);
+        }
+    }
+
+    private function maxImportFileSizeKb(): int
+    {
+        return max(1, (int) config('import.max_file_size_mb', 50)) * 1024;
+    }
+
+    private function maxImportFileSizeBytes(): int
+    {
+        return $this->maxImportFileSizeKb() * 1024;
+    }
+
+    /**
+     * Determine a safe binary upload chunk size (in bytes) that always fits
+     * within the active PHP upload_max_filesize and post_max_size limits.
+     */
+    private function resolveSafeUploadChunkBytes(): int
+    {
+        $configuredBytes = max(64, (int) config('import.upload_chunk_size_kb', 1024)) * 1024;
+        $limits = [];
+
+        $uploadMax = $this->parseIniBytes(ini_get('upload_max_filesize') ?: null);
+        if ($uploadMax > 0) {
+            $limits[] = $uploadMax;
+        }
+
+        $postMax = $this->parseIniBytes(ini_get('post_max_size') ?: null);
+        if ($postMax > 0) {
+            $limits[] = $postMax;
+        }
+
+        if (empty($limits)) {
+            return $configuredBytes;
+        }
+
+        $serverLimit = min($limits);
+        // Leave headroom for multipart/form-data overhead (headers + form fields)
+        $safeServerBudget = (int) floor($serverLimit * 0.7);
+        $safeServerBudget = min($safeServerBudget, max(64 * 1024, $serverLimit - 65536));
+
+        return max(64 * 1024, min($configuredBytes, $safeServerBudget));
+    }
+
+    /**
+     * Convert PHP ini shorthand byte values (e.g. "2M", "8M", "512K", "1G") into bytes.
+     * Returns 0 when unlimited ("0" or "-1") or empty.
+     */
+    private function parseIniBytes(?string $value): int
+    {
+        if ($value === null) {
+            return 0;
+        }
+
+        $trimmed = trim($value);
+        if ($trimmed === '' || $trimmed === '0' || $trimmed === '-1') {
+            return 0;
+        }
+
+        if (!preg_match('/^(\d+(?:\.\d+)?)\s*([kmgt])?b?$/i', $trimmed, $matches)) {
+            return 0;
+        }
+
+        $number = (float) $matches[1];
+        $unit = strtolower($matches[2] ?? '');
+
+        return match ($unit) {
+            'k' => (int) round($number * 1024),
+            'm' => (int) round($number * 1024 * 1024),
+            'g' => (int) round($number * 1024 * 1024 * 1024),
+            't' => (int) round($number * 1024 * 1024 * 1024 * 1024),
+            default => (int) round($number),
+        };
     }
 
     /**
