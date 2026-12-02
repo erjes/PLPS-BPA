@@ -577,6 +577,8 @@ class DataPlpsController extends Controller
      */
     public function inputData()
     {
+        session()->forget('import_processed_keys');
+
         $histories = \App\Models\ImportHistory::with('admin')
             ->orderBy('created_at', 'desc')
             ->take(20)
@@ -676,6 +678,12 @@ class DataPlpsController extends Controller
             
             $totalRows = max(0, $highestRow - 1); // Row 1 is header
 
+            // Clean up any previous processed keys file
+            $previousTempPath = session('last_import_path');
+            if ($previousTempPath && $previousTempPath !== $storedPath) {
+                $this->deleteProcessedKeys($previousTempPath);
+            }
+
             // Save metadata to session
             session([
                 'last_import_path' => $storedPath,
@@ -683,8 +691,9 @@ class DataPlpsController extends Controller
                 'import_row_count' => $totalRows
             ]);
 
-            // Reset processedKeys in session
-            session()->forget('import_processed_keys');
+            // Reset processedKeys (stored on disk, never in session)
+            session()->forget(['import_processed_keys', 'import_valid_row_count']);
+            $this->deleteProcessedKeys($storedPath);
 
             return response()->json([
                 'success' => true,
@@ -754,12 +763,16 @@ class DataPlpsController extends Controller
             $spreadsheet->disconnectWorksheets();
             unset($spreadsheet, $worksheet);
 
-            // Load processedKeys from session
+            // Never store processedKeys in the DB session (large files exceed MySQL max_allowed_packet)
+            session()->forget('import_processed_keys');
+
+            // Load processedKeys from temp file on disk
             if ($offset == 2) {
-                session()->forget(['import_processed_keys', 'import_valid_row_count']);
+                session()->forget('import_valid_row_count');
+                $this->deleteProcessedKeys($tempPath);
                 $processedKeys = [];
             } else {
-                $processedKeys = session('import_processed_keys', []);
+                $processedKeys = $this->loadProcessedKeys($tempPath);
             }
 
             $totalDataRows = session('import_row_count', 0);
@@ -767,6 +780,10 @@ class DataPlpsController extends Controller
             $isLastChunk = ($offset + $limit > $trueHighestRow);
 
             if ($chunkCollection->isEmpty()) {
+                if ($isLastChunk) {
+                    $this->deleteProcessedKeys($tempPath);
+                }
+
                 if ($mode === 'import' && $isLastChunk) {
                     $totalCount = session('import_valid_row_count', 0);
                     \App\Models\ImportHistory::create([
@@ -796,8 +813,13 @@ class DataPlpsController extends Controller
                 // Even if exception is thrown, $importer->errors will contain row-level errors
             }
 
-            // Save updated processedKeys and accumulated validRowCount back to session
-            session(['import_processed_keys' => $importer->processedKeys]);
+            // Persist processedKeys to temp file (only needed while more chunks remain)
+            if ($isLastChunk) {
+                $this->deleteProcessedKeys($tempPath);
+            } else {
+                $this->saveProcessedKeys($tempPath, $importer->processedKeys);
+            }
+
             $currentValidCount = session('import_valid_row_count', 0) + $importer->validRowCount;
             session(['import_valid_row_count' => $currentValidCount]);
 
@@ -820,6 +842,7 @@ class DataPlpsController extends Controller
 
                 // Clean up files and session
                 \Illuminate\Support\Facades\Storage::delete($tempPath);
+                $this->deleteProcessedKeys($tempPath);
                 session()->forget(['last_import_path', 'last_import_filename', 'import_row_count', 'import_processed_keys', 'import_valid_row_count']);
 
                 // Flash success message for the next page load (redirect)
@@ -846,6 +869,8 @@ class DataPlpsController extends Controller
      */
     public function showConfirmImport()
     {
+        session()->forget('import_processed_keys');
+
         $rowCount = session('import_row_count', 0);
         $storedPath = session('last_import_path');
         $originalName = session('last_import_filename', 'file.xlsx');
@@ -932,7 +957,8 @@ class DataPlpsController extends Controller
 
             // Clean up
             \Illuminate\Support\Facades\Storage::delete($storedPath);
-            session()->forget(['last_import_path', 'last_import_filename', 'import_row_count']);
+            $this->deleteProcessedKeys($storedPath);
+            session()->forget(['last_import_path', 'last_import_filename', 'import_row_count', 'import_processed_keys', 'import_valid_row_count']);
 
             return redirect('/input-data')
                 ->with('success', "{$importer->validRowCount} data berhasil diimport ke database!")
@@ -940,6 +966,45 @@ class DataPlpsController extends Controller
 
         } catch (\Exception $e) {
             return redirect('/input-data')->with('error', 'Gagal menyimpan data: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Path of the temp JSON file storing duplicate-check keys across chunks.
+     * Kept on disk instead of in the DB session to avoid MySQL max_allowed_packet errors.
+     */
+    private function processedKeysPath(string $tempPath): string
+    {
+        return $tempPath . '.processed-keys.json';
+    }
+
+    private function loadProcessedKeys(string $tempPath): array
+    {
+        $keysPath = $this->processedKeysPath($tempPath);
+
+        if (!Storage::exists($keysPath)) {
+            return [];
+        }
+
+        $decoded = json_decode(Storage::get($keysPath), true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    private function saveProcessedKeys(string $tempPath, array $processedKeys): void
+    {
+        Storage::put(
+            $this->processedKeysPath($tempPath),
+            json_encode($processedKeys, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE)
+        );
+    }
+
+    private function deleteProcessedKeys(string $tempPath): void
+    {
+        $keysPath = $this->processedKeysPath($tempPath);
+
+        if (Storage::exists($keysPath)) {
+            Storage::delete($keysPath);
         }
     }
 
