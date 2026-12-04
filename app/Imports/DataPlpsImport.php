@@ -72,7 +72,7 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
                 $programInputs[mb_strtolower($program)] = true;
             }
 
-            $nim = preg_replace('/[^0-9]/', '', (string) ($row[4] ?? ''));
+            $nim = preg_replace('/[^0-9]/', '', SpreadsheetRowStore::normalizeNumericString($row[4] ?? ''));
             if ($nim !== '') {
                 $nims[$nim] = true;
             }
@@ -132,7 +132,7 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
                     $fakultasInput = 'FKS';
                 }
                 $prodiInput = $this->normalize($row[3] ?? '');
-                $nimInput = preg_replace('/[^0-9]/', '', (string) ($row[4] ?? ''));
+                $nimInput = preg_replace('/[^0-9]/', '', SpreadsheetRowStore::normalizeNumericString($row[4] ?? ''));
                 $namaInput = $this->normalize($row[5] ?? '');
                 $tahunAjaranInput = trim((string) ($row[6] ?? ''));
                 $semesterInput = $this->normalizeUpper($row[7] ?? '');
@@ -141,7 +141,7 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
                 $penyelenggaraInput = $this->normalize($row[10] ?? '');
                 $mitraInput = $this->normalize($row[11] ?? '');
                 $dosenInput = $this->normalize($row[12] ?? '');
-                $sksInput = trim((string) ($row[13] ?? ''));
+                $sksInput = SpreadsheetRowStore::normalizeNumericString($row[13] ?? '');
 
                 // === DETEKSI BARIS KOSONG ===
                 if (
@@ -169,8 +169,8 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
                 if ($namaInput === '') {
                     throw new Exception('Kolom F (Nama Mahasiswa) tidak boleh kosong.');
                 }
-                if ($sksInput === '' || ! is_numeric($sksInput) || (int) $sksInput < 0) {
-                    throw new Exception("Kolom N (Jumlah SKS) harus berupa angka >= 0. Ditemukan: \"{$sksInput}\"");
+                if ($sksInput === '' || ! is_numeric($sksInput) || (float) $sksInput < 0 || floor((float) $sksInput) != (float) $sksInput) {
+                    throw new Exception("Kolom N (Jumlah SKS) harus berupa bilangan bulat >= 0. Ditemukan: \"{$sksInput}\"");
                 }
 
                 // === VALIDASI ENUM: Semester ===
@@ -256,64 +256,64 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
             $now = now()->toDateTimeString();
 
             // 1. Programs
-            $programMap = $this->syncSimpleLookup(
-                Program::class,
-                'nama_program',
-                $parsedRows,
-                'program',
-                'lower_program',
-                $now,
-                $programCache
+            $programMap = $this->syncLookup(
+                modelClass: Program::class,
+                column: 'nama_program',
+                parsedRows: $parsedRows,
+                valueKey: 'program',
+                lowerKey: 'lower_program',
+                now: $now,
+                preloadedCache: $programCache,
             );
 
             // 2. SubPrograms (scoped to program_id)
-            $subProgramMap = $this->syncScopedLookup(
-                SubProgram::class,
-                'nama_sub_program',
-                'program_id',
-                $parsedRows,
-                'sub_program',
-                'lower_sub_program',
-                fn (array $r) => $programMap[$r['lower_program']],
-                $now
+            $subProgramMap = $this->syncLookup(
+                modelClass: SubProgram::class,
+                column: 'nama_sub_program',
+                parsedRows: $parsedRows,
+                valueKey: 'sub_program',
+                lowerKey: 'lower_sub_program',
+                now: $now,
+                parentColumn: 'program_id',
+                resolveParentId: fn (array $r) => $programMap[$r['lower_program']],
             );
 
             // 3. Prodis (scoped to fakultas_id)
-            $prodiMap = $this->syncScopedLookup(
-                Prodi::class,
-                'nama_prodi',
-                'fakultas_id',
-                $parsedRows,
-                'prodi',
-                'lower_prodi',
-                fn (array $r) => $r['fakultas_id'],
-                $now
+            $prodiMap = $this->syncLookup(
+                modelClass: Prodi::class,
+                column: 'nama_prodi',
+                parsedRows: $parsedRows,
+                valueKey: 'prodi',
+                lowerKey: 'lower_prodi',
+                now: $now,
+                parentColumn: 'fakultas_id',
+                resolveParentId: fn (array $r) => $r['fakultas_id'],
             );
 
             // 4. Kegiatans (nullable)
-            $kegiatanMap = $this->syncSimpleLookup(
-                Kegiatan::class,
-                'nama_kegiatan',
-                $parsedRows,
-                'kegiatan',
-                'lower_kegiatan',
-                $now
+            $kegiatanMap = $this->syncLookup(
+                modelClass: Kegiatan::class,
+                column: 'nama_kegiatan',
+                parsedRows: $parsedRows,
+                valueKey: 'kegiatan',
+                lowerKey: 'lower_kegiatan',
+                now: $now,
             );
 
             // 5. Mitras
-            $mitraMap = $this->syncSimpleLookup(
-                Mitra::class,
-                'nama_mitra',
-                $parsedRows,
-                'mitra',
-                'lower_mitra',
-                $now
+            $mitraMap = $this->syncLookup(
+                modelClass: Mitra::class,
+                column: 'nama_mitra',
+                parsedRows: $parsedRows,
+                valueKey: 'mitra',
+                lowerKey: 'lower_mitra',
+                now: $now,
             );
 
             // 6. Mahasiswas (bulk upsert by NIM, latest row in chunk wins)
             $mahasiswaByNim = [];
             foreach ($parsedRows as $r) {
-                $prodiId = $prodiMap[$r['fakultas_id'].'|'.$r['lower_prodi']];
+                $prodiId = $prodiMap[$this->lookupKey($r['lower_prodi'], $r['fakultas_id'])];
                 $mahasiswaByNim[$r['nim']] = [
                     'nim' => $r['nim'],
                     'nama' => $r['nama'],
@@ -331,7 +331,7 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
             $dataPlpsBatch = [];
             foreach ($parsedRows as $r) {
                 $programId = $programMap[$r['lower_program']];
-                $subProgramId = $subProgramMap[$programId.'|'.$r['lower_sub_program']];
+                $subProgramId = $subProgramMap[$this->lookupKey($r['lower_sub_program'], $programId)];
                 $kegiatanId = $r['lower_kegiatan'] !== null ? ($kegiatanMap[$r['lower_kegiatan']] ?? null) : null;
                 $mitraId = $mitraMap[$r['lower_mitra']];
 
@@ -359,55 +359,78 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
     }
 
     /**
-     * Bulk sync a single-column unique lookup table (Program, Kegiatan, Mitra).
-     * Returns map: [lower_name => id].
+     * Build map key for simple (unscoped) or parent-scoped lookup tables.
      */
-    private function syncSimpleLookup(
+    private function lookupKey(string $lowerValue, ?int $parentId = null): string
+    {
+        return $parentId === null ? $lowerValue : $parentId.'|'.$lowerValue;
+    }
+
+    /**
+     * Bulk sync either a single-column (Program, Kegiatan, Mitra) or parent-scoped (SubProgram, Prodi) lookup table.
+     *
+     * @return array<string, int>
+     */
+    private function syncLookup(
         string $modelClass,
         string $column,
         array $parsedRows,
         string $valueKey,
         string $lowerKey,
         string $now,
-        ?Collection $preloadedCache = null
+        ?Collection $preloadedCache = null,
+        ?string $parentColumn = null,
+        ?callable $resolveParentId = null,
     ): array {
-        $distinctValues = [];
+        $distinct = [];
+        $lowerNames = [];
+
         foreach ($parsedRows as $r) {
             $lower = $r[$lowerKey];
             if ($lower === null) {
                 continue;
             }
-            if (! isset($distinctValues[$lower])) {
-                $distinctValues[$lower] = $r[$valueKey];
+
+            $parentId = $resolveParentId !== null ? (int) $resolveParentId($r) : null;
+            $key = $this->lookupKey($lower, $parentId);
+
+            if (! isset($distinct[$key])) {
+                $distinct[$key] = [
+                    'value' => $r[$valueKey],
+                    'lower' => $lower,
+                    'parent_id' => $parentId,
+                ];
+                $lowerNames[$lower] = true;
             }
         }
 
-        if (empty($distinctValues)) {
+        if (empty($distinct)) {
             return [];
         }
 
         $idMap = [];
-        if ($preloadedCache !== null) {
+        if ($preloadedCache !== null && $parentColumn === null) {
             foreach ($preloadedCache as $lower => $model) {
                 $idMap[$lower] = $model->id;
             }
         } else {
-            foreach (array_chunk(array_keys($distinctValues), self::BATCH_SIZE) as $chunk) {
-                $found = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
-                foreach ($found as $model) {
-                    $idMap[mb_strtolower($model->{$column})] = $model->id;
-                }
-            }
+            $this->fetchLookupIds($modelClass, $column, $parentColumn, array_keys($lowerNames), $idMap);
         }
 
         $missing = [];
-        foreach ($distinctValues as $lower => $original) {
-            if (! isset($idMap[$lower])) {
-                $missing[$lower] = [
-                    $column => $original,
+        $missingLowers = [];
+        foreach ($distinct as $key => $entry) {
+            if (! isset($idMap[$key])) {
+                $payload = [
+                    $column => $entry['value'],
                     'created_at' => $now,
                     'updated_at' => $now,
                 ];
+                if ($parentColumn !== null) {
+                    $payload[$parentColumn] = $entry['parent_id'];
+                }
+                $missing[$key] = $payload;
+                $missingLowers[$entry['lower']] = true;
             }
         }
 
@@ -416,19 +439,18 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
                 $modelClass::insertOrIgnore($batch);
             }
 
-            foreach (array_chunk(array_keys($missing), self::BATCH_SIZE) as $chunk) {
-                $reloaded = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
-                foreach ($reloaded as $model) {
-                    $idMap[mb_strtolower($model->{$column})] = $model->id;
-                }
-            }
+            $this->fetchLookupIds($modelClass, $column, $parentColumn, array_keys($missingLowers), $idMap);
 
             // Fallback for DB collation edge cases (e.g. accent-insensitive unique matches)
-            foreach ($missing as $lower => $payload) {
-                if (! isset($idMap[$lower])) {
-                    $fallback = $modelClass::where($column, $payload[$column])->first();
+            foreach ($missing as $key => $payload) {
+                if (! isset($idMap[$key])) {
+                    $query = $modelClass::where($column, $payload[$column]);
+                    if ($parentColumn !== null) {
+                        $query->where($parentColumn, $payload[$parentColumn]);
+                    }
+                    $fallback = $query->first();
                     if ($fallback) {
-                        $idMap[$lower] = $fallback->id;
+                        $idMap[$key] = $fallback->id;
                     }
                 }
             }
@@ -437,87 +459,20 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
         return $idMap;
     }
 
-    /**
-     * Bulk sync a parent-scoped unique lookup table (SubProgram, Prodi).
-     * Returns map: ["{parentId}|{lower_name}" => id].
-     */
-    private function syncScopedLookup(
+    private function fetchLookupIds(
         string $modelClass,
         string $column,
-        string $parentColumn,
-        array $parsedRows,
-        string $valueKey,
-        string $lowerKey,
-        callable $resolveParentId,
-        string $now
-    ): array {
-        $distinctPairs = [];
-        $lowerNames = [];
-        foreach ($parsedRows as $r) {
-            $parentId = $resolveParentId($r);
-            $lower = $r[$lowerKey];
-            $compositeKey = $parentId.'|'.$lower;
-            if (! isset($distinctPairs[$compositeKey])) {
-                $distinctPairs[$compositeKey] = [
-                    'parent_id' => $parentId,
-                    'value' => $r[$valueKey],
-                    'lower' => $lower,
-                ];
-                $lowerNames[$lower] = true;
-            }
-        }
-
-        if (empty($distinctPairs)) {
-            return [];
-        }
-
-        $idMap = [];
-        foreach (array_chunk(array_keys($lowerNames), self::BATCH_SIZE) as $chunk) {
+        ?string $parentColumn,
+        array $lowerNames,
+        array &$idMap
+    ): void {
+        foreach (array_chunk($lowerNames, self::BATCH_SIZE) as $chunk) {
             $found = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
             foreach ($found as $model) {
-                $idMap[$model->{$parentColumn}.'|'.mb_strtolower($model->{$column})] = $model->id;
+                $parentId = $parentColumn !== null ? (int) $model->{$parentColumn} : null;
+                $idMap[$this->lookupKey(mb_strtolower($model->{$column}), $parentId)] = $model->id;
             }
         }
-
-        $missing = [];
-        $missingLowers = [];
-        foreach ($distinctPairs as $compositeKey => $pair) {
-            if (! isset($idMap[$compositeKey])) {
-                $missing[$compositeKey] = [
-                    $column => $pair['value'],
-                    $parentColumn => $pair['parent_id'],
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ];
-                $missingLowers[$pair['lower']] = true;
-            }
-        }
-
-        if (! empty($missing)) {
-            foreach (array_chunk(array_values($missing), self::BATCH_SIZE) as $batch) {
-                $modelClass::insertOrIgnore($batch);
-            }
-
-            foreach (array_chunk(array_keys($missingLowers), self::BATCH_SIZE) as $chunk) {
-                $reloaded = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
-                foreach ($reloaded as $model) {
-                    $idMap[$model->{$parentColumn}.'|'.mb_strtolower($model->{$column})] = $model->id;
-                }
-            }
-
-            foreach ($missing as $compositeKey => $payload) {
-                if (! isset($idMap[$compositeKey])) {
-                    $fallback = $modelClass::where($parentColumn, $payload[$parentColumn])
-                        ->where($column, $payload[$column])
-                        ->first();
-                    if ($fallback) {
-                        $idMap[$compositeKey] = $fallback->id;
-                    }
-                }
-            }
-        }
-
-        return $idMap;
     }
 
     // =============================================

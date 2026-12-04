@@ -1,12 +1,15 @@
+import {
+    CHUNK_SIZE,
+    ChunkRequestError,
+    parseErrorResponse,
+    runChunkedRequest,
+} from './import-chunk-runner.js';
+
 const uploadZone = document.getElementById('uploadZone');
 const fileInput = document.getElementById('fileInput');
 const uploadProgress = document.getElementById('uploadProgress');
 const uploadForm = document.getElementById('uploadForm');
 const resumeChunkBtn = document.getElementById('resumeChunkBtn');
-
-const CHUNK_SIZE = 1000;
-const MAX_CHUNK_RETRIES = 3;
-const CHUNK_DELAY_MS = 100;
 
 let pendingResumeState = null;
 
@@ -17,12 +20,11 @@ if (resumeChunkBtn) {
         pendingResumeState = null;
         document.getElementById('genericErrorModal').style.display = 'none';
         document.getElementById('progressModal').style.display = 'flex';
-        validateChunk(tempPath, offset, limit, totalRows, allErrors, 0);
+        startValidationFrom(tempPath, offset, limit, totalRows, allErrors);
     });
 }
 
 if (uploadZone && fileInput) {
-    // Drag & Drop
     ['dragenter', 'dragover'].forEach(e => {
         uploadZone.addEventListener(e, ev => { ev.preventDefault(); uploadZone.classList.add('dragover'); });
     });
@@ -39,7 +41,6 @@ if (uploadZone && fileInput) {
         }
     });
 
-    // File input change
     fileInput.addEventListener('change', function() {
         if (this.files[0]) showFile(this.files[0]);
     });
@@ -65,39 +66,6 @@ function formatSize(bytes) {
     return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
-function isRetryableError(err) {
-    if (!err) return true;
-    if (err.isNetworkError) return true;
-    if (typeof err.status === 'number') {
-        return err.status >= 500 || err.status === 408 || err.status === 429;
-    }
-    return false;
-}
-
-function parseErrorResponse(response, fallbackContext) {
-    const status = response.status;
-    const contentType = response.headers.get('content-type') || '';
-
-    if (contentType.includes('application/json')) {
-        return response.json()
-            .then(body => {
-                const msg = body && typeof body.message === 'string' && body.message.trim() !== ''
-                    ? body.message.trim()
-                    : `Kesalahan Server (HTTP ${status}) ${fallbackContext}.`;
-                throw { status, message: msg };
-            })
-            .catch(err => {
-                if (err && typeof err.status === 'number') throw err;
-                throw { status, message: `Kesalahan Server (HTTP ${status}) ${fallbackContext}.` };
-            });
-    }
-
-    return response.text().then(() => {
-        throw { status, message: `Kesalahan Server (HTTP ${status}) ${fallbackContext}. Silakan periksa log server untuk detail.` };
-    });
-}
-
-// Intercept form submit for AJAX chunk validation
 if (uploadForm) {
     uploadForm.addEventListener('submit', function(e) {
         e.preventDefault();
@@ -107,7 +75,6 @@ if (uploadForm) {
 
         pendingResumeState = null;
 
-        // Show Progress Modal
         const progressModal = document.getElementById('progressModal');
         const progressTitle = document.getElementById('progressTitle');
         const progressStatus = document.getElementById('progressStatus');
@@ -120,7 +87,6 @@ if (uploadForm) {
         progressBar.style.width = '0%';
         progressPercent.textContent = '0%';
 
-        // Check file size limit (10MB matching backend validation)
         const maxSize = 10 * 1024 * 1024;
         if (file.size > maxSize) {
             progressModal.style.display = 'none';
@@ -128,7 +94,6 @@ if (uploadForm) {
             return;
         }
 
-        // Prepare upload data
         const formData = new FormData();
         formData.append('file', file);
         formData.append('_token', window.InputConfig.csrfToken);
@@ -137,33 +102,34 @@ if (uploadForm) {
             method: 'POST',
             body: formData,
             headers: {
-                'Accept': 'application/json'
-            }
+                'Accept': 'application/json',
+            },
         })
         .then(response => {
             if (!response.ok) {
                 if (response.status === 413) {
-                    throw { status: 413, message: 'Ukuran file terlalu besar (Content Too Large). Konfigurasi server PHP (post_max_size / upload_max_filesize) Anda menolak file ini.' };
+                    throw new ChunkRequestError(
+                        'Ukuran file terlalu besar (Content Too Large). Konfigurasi server PHP (post_max_size / upload_max_filesize) Anda menolak file ini.',
+                        { status: 413, retryable: false }
+                    );
                 }
                 return parseErrorResponse(response, 'saat mengunggah berkas');
             }
             return response.json();
         })
         .then(data => {
-            if (data.success) {
-                const totalRows = data.total_rows;
-                const tempPath = data.temp_path;
-
-                if (totalRows <= 0) {
-                    throw { status: 422, message: 'Berkas Excel tidak memiliki baris data (kosong).' };
-                }
-
-                // Start validating in chunks
-                const allErrors = [];
-                validateChunk(tempPath, 2, CHUNK_SIZE, totalRows, allErrors, 0);
-            } else {
-                throw { status: 422, message: data.message || 'Gagal mengunggah berkas.' };
+            if (!data || !data.success) {
+                throw new ChunkRequestError((data && data.message) || 'Gagal mengunggah berkas.', { status: 422 });
             }
+
+            const totalRows = data.total_rows;
+            const tempPath = data.temp_path;
+
+            if (totalRows <= 0) {
+                throw new ChunkRequestError('Berkas Excel tidak memiliki baris data (kosong).', { status: 422 });
+            }
+
+            startValidationFrom(tempPath, 2, CHUNK_SIZE, totalRows, []);
         })
         .catch(err => {
             progressModal.style.display = 'none';
@@ -176,99 +142,41 @@ if (uploadForm) {
     });
 }
 
-function validateChunk(tempPath, offset, limit, totalRows, allErrors, retryCount) {
-    const progressStatus = document.getElementById('progressStatus');
-    const progressBar = document.getElementById('progressBar');
-    const progressPercent = document.getElementById('progressPercent');
-
-    const endRow = Math.min(offset + limit - 1, totalRows + 1);
-    const displayStart = offset - 1;
-    const displayEnd = endRow - 1;
-
-    progressStatus.textContent = retryCount > 0
-        ? `Mencoba ulang validasi baris ${displayStart} s/d ${displayEnd} dari ${totalRows} (percobaan ${retryCount}/${MAX_CHUNK_RETRIES})...`
-        : `Memvalidasi baris ${displayStart} s/d ${displayEnd} dari ${totalRows}...`;
-
-    const processed = offset - 2;
-    const percent = Math.floor((processed / totalRows) * 100);
-    progressBar.style.width = `${percent}%`;
-    progressPercent.textContent = `${percent}%`;
-
-    fetch(window.InputConfig.processChunkRoute, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'X-CSRF-TOKEN': window.InputConfig.csrfToken
-        },
-        body: JSON.stringify({
-            temp_path: tempPath,
-            mode: 'validate',
-            offset: offset,
-            limit: limit
-        })
-    })
-    .catch(networkErr => {
-        throw {
-            isNetworkError: true,
-            message: `Koneksi ke server terputus saat memvalidasi baris ${offset} - ${endRow} (${networkErr.message || 'NetworkError'}).`
-        };
-    })
-    .then(response => {
-        if (!response.ok) {
-            return parseErrorResponse(response, `saat memvalidasi baris ${offset} - ${endRow}`);
-        }
-        return response.json();
-    })
-    .then(data => {
-        if (data.success) {
+function startValidationFrom(tempPath, offset, limit, totalRows, allErrors) {
+    runChunkedRequest({
+        route: window.InputConfig.processChunkRoute,
+        csrfToken: window.InputConfig.csrfToken,
+        tempPath,
+        mode: 'validate',
+        totalRows,
+        offset,
+        limit,
+        verbActive: 'Memvalidasi',
+        verbRetry: 'validasi',
+        verbError: 'memvalidasi',
+        progressStatus: document.getElementById('progressStatus'),
+        progressBar: document.getElementById('progressBar'),
+        progressPercent: document.getElementById('progressPercent'),
+        onChunkData: data => {
             if (data.errors && data.errors.length > 0) {
                 allErrors.push(...data.errors);
             }
-
-            const nextOffset = offset + limit;
-            if (nextOffset <= totalRows + 1) {
-                setTimeout(() => {
-                    validateChunk(tempPath, nextOffset, limit, totalRows, allErrors, 0);
-                }, CHUNK_DELAY_MS);
+        },
+        onComplete: () => {
+            document.getElementById('progressModal').style.display = 'none';
+            if (allErrors.length > 0) {
+                renderValidationErrors(allErrors);
             } else {
-                progressBar.style.width = '100%';
-                progressPercent.textContent = '100%';
-
-                setTimeout(() => {
-                    document.getElementById('progressModal').style.display = 'none';
-
-                    if (allErrors.length > 0) {
-                        renderValidationErrors(allErrors);
-                    } else {
-                        window.location.href = window.InputConfig.confirmShowRoute;
-                    }
-                }, 400);
+                window.location.href = window.InputConfig.confirmShowRoute;
             }
-        } else {
-            throw { status: 422, message: data.message || 'Gagal memproses validasi data.' };
-        }
-    })
-    .catch(err => {
-        if (isRetryableError(err) && retryCount < MAX_CHUNK_RETRIES) {
-            const nextAttempt = retryCount + 1;
-            const delayMs = 2000 * Math.pow(2, retryCount); // 2s, 4s, 8s
-            const delaySec = Math.round(delayMs / 1000);
-            progressStatus.textContent = `Gangguan koneksi/server pada baris ${displayStart}–${displayEnd}. Mencoba ulang (${nextAttempt}/${MAX_CHUNK_RETRIES}) dalam ${delaySec} detik...`;
-
-            setTimeout(() => {
-                validateChunk(tempPath, offset, limit, totalRows, allErrors, nextAttempt);
-            }, delayMs);
-            return;
-        }
-
-        document.getElementById('progressModal').style.display = 'none';
-        const canResume = isRetryableError(err);
-        if (canResume) {
-            pendingResumeState = { tempPath, offset, limit, totalRows, allErrors };
-        }
-        const msg = (err && err.message) ? err.message : `Terjadi kesalahan saat memvalidasi baris ${offset} - ${endRow}.`;
-        showGenericError(msg, canResume);
+        },
+        onFail: ({ message, canResume, resumeOffset, limit: chunkLimit }) => {
+            document.getElementById('progressModal').style.display = 'none';
+            if (canResume) {
+                pendingResumeState = { tempPath, offset: resumeOffset, limit: chunkLimit, totalRows, allErrors };
+            }
+            showGenericError(message, canResume);
+        },
     });
 }
 

@@ -4,6 +4,7 @@ namespace App\Imports;
 
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Storage;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use SplFileObject;
 use XMLReader;
 use ZipArchive;
@@ -11,6 +12,8 @@ use ZipArchive;
 class SpreadsheetRowStore
 {
     private const COLUMN_COUNT = 14;
+
+    private const TEMP_DIR = 'temp-imports';
 
     /**
      * Validate that a temporary import path stays strictly inside temp-imports/.
@@ -35,30 +38,71 @@ class SpreadsheetRowStore
     }
 
     /**
+     * Expand scientific notation numbers (e.g. "1.30122000123E+11") to plain decimal strings
+     * without losing precision or leaking exponent digits.
+     */
+    public static function normalizeNumericString($value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+
+        $str = trim((string) $value);
+        if (! preg_match('/^([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/', $str, $m)) {
+            return $str;
+        }
+
+        $sign = $m[1] === '-' ? '-' : '';
+        $intPart = $m[2];
+        $fracPart = $m[3] ?? '';
+        $exp = (int) $m[4];
+
+        $digits = $intPart.$fracPart;
+        $decimalPos = strlen($intPart) + $exp;
+
+        if ($decimalPos <= 0) {
+            $result = '0.'.str_repeat('0', -$decimalPos).$digits;
+            $result = rtrim(rtrim($result, '0'), '.');
+        } elseif ($decimalPos >= strlen($digits)) {
+            $result = $digits.str_repeat('0', $decimalPos - strlen($digits));
+        } else {
+            $result = substr($digits, 0, $decimalPos).'.'.substr($digits, $decimalPos);
+            $result = rtrim(rtrim($result, '0'), '.');
+        }
+
+        $result = ltrim($result, '0');
+        if ($result === '' || str_starts_with($result, '.')) {
+            $result = '0'.$result;
+        }
+
+        return $sign.$result;
+    }
+
+    /**
      * Stream-extract rows 2..N of an .xlsx or .csv file into a line-indexed .ndjson file.
      * Returns the number of extracted non-empty data rows, or null if fallback to PhpSpreadsheet is needed.
+     * Always deletes any partial .ndjson file if extraction fails or bails out.
      */
     public static function extractToNdjson(string $sourceFullPath, string $ndjsonFullPath, string $extension): ?int
     {
         $ext = strtolower($extension);
+        $result = null;
 
         try {
             if ($ext === 'csv') {
-                return self::extractCsvToNdjson($sourceFullPath, $ndjsonFullPath);
-            }
-
-            if ($ext === 'xlsx') {
-                return self::extractXlsxToNdjson($sourceFullPath, $ndjsonFullPath);
+                $result = self::extractCsvToNdjson($sourceFullPath, $ndjsonFullPath);
+            } elseif ($ext === 'xlsx') {
+                $result = self::extractXlsxToNdjson($sourceFullPath, $ndjsonFullPath);
             }
         } catch (\Throwable $e) {
-            if (is_file($ndjsonFullPath)) {
-                @unlink($ndjsonFullPath);
-            }
-
-            return null;
+            $result = null;
         }
 
-        return null;
+        if ($result === null && is_file($ndjsonFullPath)) {
+            @unlink($ndjsonFullPath);
+        }
+
+        return $result;
     }
 
     /**
@@ -93,43 +137,64 @@ class SpreadsheetRowStore
     }
 
     /**
-     * Load chunk processing state from disk instead of database/cookie session.
+     * Unified chunk reader: reads from extracted .ndjson if present, else falls back to PhpSpreadsheet ChunkReadFilter.
+     *
+     * @return array{rows: Collection, highest_row: int}
      */
-    public static function loadState(string $tempPath): array
+    public static function readChunkWithFallback(string $tempPath, int $offset, int $limit): array
     {
-        $statePath = self::stateRelativePath($tempPath);
-        if (! Storage::exists($statePath)) {
-            return self::defaultState();
+        $ndjsonPath = self::ndjsonRelativePath($tempPath);
+
+        if (Storage::exists($ndjsonPath)) {
+            return [
+                'rows' => self::readChunk(Storage::path($ndjsonPath), $offset, $limit),
+                'highest_row' => 0,
+            ];
         }
 
-        $raw = Storage::get($statePath);
-        $decoded = is_string($raw) ? json_decode($raw, true) : null;
+        $fullPath = Storage::path($tempPath);
+        $reader = IOFactory::createReaderForFile($fullPath);
+        $reader->setReadDataOnly(true);
 
-        return is_array($decoded) ? array_merge(self::defaultState(), $decoded) : self::defaultState();
-    }
+        $chunkFilter = new ChunkReadFilter($offset, $limit);
+        $reader->setReadFilter($chunkFilter);
 
-    /**
-     * Save chunk processing state atomically to disk.
-     */
-    public static function saveState(string $tempPath, array $state): void
-    {
-        $statePath = self::stateRelativePath($tempPath);
-        $fullPath = Storage::path($statePath);
-        $dir = dirname($fullPath);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $spreadsheet = $reader->load($fullPath);
+        $worksheet = $spreadsheet->getActiveSheet();
+        $highestRow = $worksheet->getHighestRow();
+
+        $rows = collect();
+        for ($rowNum = $offset; $rowNum < $offset + $limit; $rowNum++) {
+            if ($rowNum > $highestRow) {
+                break;
+            }
+
+            $rowValues = [];
+            for ($col = 1; $col <= self::COLUMN_COUNT; $col++) {
+                $cell = $worksheet->getCellByColumnAndRow($col, $rowNum);
+                $rowValues[] = $cell->isFormula() ? $cell->getCalculatedValue() : $cell->getValue();
+            }
+            $rows->put($rowNum, $rowValues);
         }
 
-        $tmpFile = $fullPath.'.'.uniqid('tmp_', true);
-        file_put_contents($tmpFile, json_encode($state, JSON_UNESCAPED_UNICODE));
-        rename($tmpFile, $fullPath);
+        $spreadsheet->disconnectWorksheets();
+        unset($spreadsheet, $worksheet);
+
+        return [
+            'rows' => $rows,
+            'highest_row' => $highestRow,
+        ];
     }
 
     /**
      * Delete uploaded temp file along with extracted .ndjson and .state.json files.
      */
-    public static function cleanup(string $tempPath): void
+    public static function cleanup(?string $tempPath): void
     {
+        if (! self::isSafeTempPath($tempPath)) {
+            return;
+        }
+
         $paths = [
             $tempPath,
             self::ndjsonRelativePath($tempPath),
@@ -143,16 +208,30 @@ class SpreadsheetRowStore
         }
     }
 
-    private static function defaultState(): array
+    /**
+     * Sweep orphaned files in temp-imports/ older than $maxAgeSeconds (default 24 hours).
+     */
+    public static function sweepStaleFiles(int $maxAgeSeconds = 86400): void
     {
-        return [
-            'validate_processed_keys' => [],
-            'validate_valid_count' => 0,
-            'validate_last_offset' => 0,
-            'import_processed_keys' => [],
-            'import_valid_count' => 0,
-            'import_last_offset' => 0,
-        ];
+        $dir = Storage::path(self::TEMP_DIR);
+        if (! is_dir($dir)) {
+            return;
+        }
+
+        $cutoff = time() - $maxAgeSeconds;
+        foreach (scandir($dir) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+
+            $fullPath = $dir.DIRECTORY_SEPARATOR.$entry;
+            if (is_file($fullPath)) {
+                $mtime = @filemtime($fullPath);
+                if ($mtime !== false && $mtime < $cutoff) {
+                    @unlink($fullPath);
+                }
+            }
+        }
     }
 
     private static function extractCsvToNdjson(string $sourceFullPath, string $ndjsonFullPath): ?int
@@ -228,7 +307,6 @@ class SpreadsheetRowStore
                 return null;
             }
 
-            // 1. Parse sharedStrings.xml (optional)
             $sharedStrings = [];
             if ($zip->locateName('xl/sharedStrings.xml') !== false) {
                 $ssTmp = self::extractZipEntryToTempFile($zip, 'xl/sharedStrings.xml');
@@ -239,7 +317,6 @@ class SpreadsheetRowStore
                 $sharedStrings = self::parseSharedStrings($ssTmp);
             }
 
-            // 2. Stream first worksheet XML directly to NDJSON
             $sheetTmp = self::extractZipEntryToTempFile($zip, $sheetEntry);
             if ($sheetTmp === null) {
                 return null;
@@ -300,25 +377,10 @@ class SpreadsheetRowStore
                         $hasValue = false;
                         $rawValue = '';
                         $inlineValue = '';
-                        $inPhonetic = false;
 
                         while ($reader->read()) {
                             if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'c') {
                                 break;
-                            }
-
-                            if ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'rPh') {
-                                if (! $reader->isEmptyElement) {
-                                    $inPhonetic = true;
-                                }
-
-                                continue;
-                            }
-
-                            if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'rPh') {
-                                $inPhonetic = false;
-
-                                continue;
                             }
 
                             if ($reader->nodeType !== XMLReader::ELEMENT) {
@@ -330,15 +392,13 @@ class SpreadsheetRowStore
                             } elseif ($reader->localName === 'v') {
                                 $hasValue = true;
                                 $rawValue = $reader->isEmptyElement ? '' : $reader->readString();
-                            } elseif ($cellType === 'inlineStr' && ! $inPhonetic && $reader->localName === 't') {
-                                if (! $reader->isEmptyElement) {
-                                    $inlineValue .= $reader->readString();
-                                }
+                            } elseif ($cellType === 'inlineStr' && $reader->localName === 'is' && ! $reader->isEmptyElement) {
+                                $inlineValue .= self::readTextSkippingPhonetic($reader, 'is');
                             }
                         }
 
-                        // If a cell contains a formula without a cached value, bail out to PhpSpreadsheet
-                        if ($hasFormula && ! $hasValue) {
+                        // Bail out to PhpSpreadsheet if a formula cell has no cached value (missing or empty <v>)
+                        if ($hasFormula && (! $hasValue || trim($rawValue) === '')) {
                             return null;
                         }
 
@@ -350,7 +410,10 @@ class SpreadsheetRowStore
                         } elseif ($cellType === 'b') {
                             $decodedValue = $hasValue ? ($rawValue === '1' ? '1' : '0') : null;
                         } elseif ($hasValue) {
-                            $decodedValue = $rawValue;
+                            // Expand scientific notation on numeric cells (e.g. long NIMs stored as 1.301E+11)
+                            $decodedValue = ($cellType === '' || $cellType === 'n')
+                                ? self::normalizeNumericString($rawValue)
+                                : $rawValue;
                         }
 
                         if ($decodedValue !== null && trim((string) $decodedValue) !== '') {
@@ -379,6 +442,41 @@ class SpreadsheetRowStore
                 }
             }
         }
+    }
+
+    /**
+     * Collect all <t> text inside a container element (<si> or <is>), skipping <rPh> phonetic runs.
+     */
+    private static function readTextSkippingPhonetic(XMLReader $reader, string $endLocalName): string
+    {
+        $text = '';
+        $inPhonetic = false;
+
+        while ($reader->read()) {
+            if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === $endLocalName) {
+                break;
+            }
+
+            if ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'rPh') {
+                if (! $reader->isEmptyElement) {
+                    $inPhonetic = true;
+                }
+
+                continue;
+            }
+
+            if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'rPh') {
+                $inPhonetic = false;
+
+                continue;
+            }
+
+            if ($reader->nodeType === XMLReader::ELEMENT && ! $inPhonetic && $reader->localName === 't' && ! $reader->isEmptyElement) {
+                $text .= $reader->readString();
+            }
+        }
+
+        return $text;
     }
 
     private static function resolveFirstSheetPath(ZipArchive $zip): ?string
@@ -463,52 +561,12 @@ class SpreadsheetRowStore
             return $strings;
         }
 
-        $inSi = false;
-        $inPhonetic = false;
-        $current = '';
-
         try {
             while ($reader->read()) {
                 if ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'si') {
-                    $current = '';
-                    if ($reader->isEmptyElement) {
-                        $strings[] = '';
-                    } else {
-                        $inSi = true;
-                    }
-
-                    continue;
-                }
-
-                if (! $inSi) {
-                    continue;
-                }
-
-                if ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'rPh') {
-                    if (! $reader->isEmptyElement) {
-                        $inPhonetic = true;
-                    }
-
-                    continue;
-                }
-
-                if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'rPh') {
-                    $inPhonetic = false;
-
-                    continue;
-                }
-
-                if ($reader->nodeType === XMLReader::ELEMENT && ! $inPhonetic && $reader->localName === 't') {
-                    if (! $reader->isEmptyElement) {
-                        $current .= $reader->readString();
-                    }
-
-                    continue;
-                }
-
-                if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'si') {
-                    $strings[] = $current;
-                    $inSi = false;
+                    $strings[] = $reader->isEmptyElement
+                        ? ''
+                        : self::readTextSkippingPhonetic($reader, 'si');
                 }
             }
         } finally {
