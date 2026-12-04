@@ -10,8 +10,14 @@ use App\Models\Fakultas;
 use App\Models\Prodi;
 use App\Models\Program;
 use App\Models\SubProgram;
+use App\Models\ExportHistory;
+use App\Jobs\GenerateMahasiswaMbkmExport;
+use App\Support\DataPlpsFilter;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Maatwebsite\Excel\Facades\Excel;
 use App\Imports\DataPlpsImport;
 
@@ -338,16 +344,10 @@ class DataPlpsController extends Controller
         }
 
         $query = DataPlps::with(['program', 'subProgram', 'mahasiswa.prodi.fakultas', 'kegiatan', 'mitra']);
-        $this->applyEloquentFilters($query, $request);
 
-        if ($request->search_nama) {
-            $query->whereHas('mahasiswa', function ($q) use ($request) {
-                $q->where('nama', 'LIKE', '%' . $request->search_nama . '%');
-            });
-        }
-        if ($request->search_nim) {
-            $query->where('nim', 'LIKE', '%' . $request->search_nim . '%');
-        }
+        // Dropdown filters + search_nama/search_nim, all handled by the shared
+        // filter so the table and the Excel export always match.
+        $this->applyEloquentFilters($query, $request);
 
         $paginated = $query->orderBy('id', 'desc')->paginate(100);
 
@@ -389,48 +389,18 @@ class DataPlpsController extends Controller
      */
     private function expandIds($input)
     {
-        $values = (array) $input;
-        $expanded = [];
-        foreach ($values as $v) {
-            foreach (explode(',', $v) as $id) {
-                $id = trim($id);
-                if ($id !== '') $expanded[] = $id;
-            }
-        }
-        return array_unique($expanded);
+        return DataPlpsFilter::expandIds($input);
     }
 
     /**
-     * Apply filters to Eloquent DataPlps query
+     * Apply filters to Eloquent DataPlps query.
+     *
+     * Delegated to App\Support\DataPlpsFilter so the dashboard, the data
+     * table, the PDF export and the queued Excel export share one implementation.
      */
     private function applyEloquentFilters($query, Request $request)
     {
-        if ($request->has('program_id') && !empty(array_filter((array)$request->program_id))) {
-            $query->whereIn('program_id', $this->expandIds($request->program_id));
-        }
-        if ($request->has('sub_program_id') && !empty(array_filter((array)$request->sub_program_id))) {
-            $query->whereIn('sub_program_id', $this->expandIds($request->sub_program_id));
-        }
-        if ($request->has('mitra_id') && !empty(array_filter((array)$request->mitra_id))) {
-            $query->whereIn('mitra_id', $this->expandIds($request->mitra_id));
-        }
-        if ($request->has('penyelenggara') && !empty(array_filter((array)$request->penyelenggara))) {
-            $query->whereIn('penyelenggara', (array)$request->penyelenggara);
-        }
-        if ($request->has('fakultas_id') && !empty(array_filter((array)$request->fakultas_id))) {
-            $ids = $this->expandIds($request->fakultas_id);
-            $query->whereHas('mahasiswa.prodi', fn($q) => $q->whereIn('fakultas_id', $ids));
-        }
-        if ($request->has('prodi_id') && !empty(array_filter((array)$request->prodi_id))) {
-            $ids = $this->expandIds($request->prodi_id);
-            $query->whereHas('mahasiswa', fn($q) => $q->whereIn('prodi_id', $ids));
-        }
-        if ($request->has('semester_ta') && !empty(array_filter((array)$request->semester_ta))) {
-            $query->whereIn('semester_ta', (array)$request->semester_ta);
-        }
-        if ($request->has('tahun_ajaran') && !empty(array_filter((array)$request->tahun_ajaran))) {
-            $query->whereIn('tahun_ajaran', (array)$request->tahun_ajaran);
-        }
+        DataPlpsFilter::apply($query, $request->all());
     }
 
     /**
@@ -608,12 +578,21 @@ class DataPlpsController extends Controller
      */
     public function inputData()
     {
+        session()->forget('import_processed_keys');
+
         $histories = \App\Models\ImportHistory::with('admin')
             ->orderBy('created_at', 'desc')
             ->take(20)
             ->get();
 
-        return view('input-data', compact('histories'));
+        $uploadConfig = [
+            'maxFileSizeBytes' => $this->maxImportFileSizeBytes(),
+            'maxFileSizeMb' => max(1, (int) config('import.max_file_size_mb', 50)),
+            'uploadChunkSizeBytes' => $this->resolveSafeUploadChunkBytes(),
+            'rowChunkSize' => max(100, (int) config('import.row_chunk_size', 1000)),
+        ];
+
+        return view('input-data', compact('histories', 'uploadConfig'));
     }
 
     /**
@@ -623,12 +602,14 @@ class DataPlpsController extends Controller
      */
     public function validateImport(Request $request)
     {
+        $this->configureImportRuntime();
+
         if (!$request->hasFile('file') || !$request->file('file')->isValid()) {
             return back()->with('error', 'File tidak ditemukan atau ukuran file melebihi batas upload maksimal server (upload_max_filesize di php.ini).');
         }
 
         $request->validate([
-            'file' => 'required|file|max:10240'
+            'file' => 'required|file|max:' . $this->maxImportFileSizeKb()
         ]);
 
         $extension = $request->file('file')->getClientOriginalExtension();
@@ -667,10 +648,12 @@ class DataPlpsController extends Controller
     }
 
     /**
-     * AJAX Step 1: Upload and save spreadsheet temporarily, return row count.
+     * AJAX Step 1 (legacy / single-request): Upload and save spreadsheet temporarily, return row count.
      */
     public function uploadTempFile(Request $request)
     {
+        $this->configureImportRuntime();
+
         if (!$request->hasFile('file') || !$request->file('file')->isValid()) {
             return response()->json([
                 'success' => false,
@@ -679,7 +662,7 @@ class DataPlpsController extends Controller
         }
 
         $request->validate([
-            'file' => 'required|file|max:10240'
+            'file' => 'required|file|max:' . $this->maxImportFileSizeKb()
         ]);
 
         $extension = $request->file('file')->getClientOriginalExtension();
@@ -691,16 +674,167 @@ class DataPlpsController extends Controller
         }
 
         $originalName = $request->file('file')->getClientOriginalName();
-
-        // Clean up previous session temp files & opportunistically sweep >24h orphans
-        \App\Imports\SpreadsheetRowStore::cleanup(session('last_import_path'));
-        \App\Imports\SpreadsheetRowStore::sweepStaleFiles();
-
         $storedPath = $request->file('file')->store('temp-imports');
 
-        $fullPath = \Illuminate\Support\Facades\Storage::path($storedPath);
+        return $this->finalizeUploadedImport($storedPath, $originalName);
+    }
+
+    /**
+     * AJAX Step 1 (chunked): Receive a small binary chunk of the spreadsheet and assemble on final chunk.
+     * Bypasses PHP upload_max_filesize / post_max_size limits on any server configuration.
+     */
+    public function uploadChunk(Request $request)
+    {
+        $this->configureImportRuntime();
+
+        if (!$request->hasFile('chunk') || !$request->file('chunk')->isValid()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Potongan berkas gagal diunggah ke server. Silakan coba lagi.'
+            ], 422);
+        }
+
+        $maxFileBytes = $this->maxImportFileSizeBytes();
+
+        $validated = $request->validate([
+            'upload_id' => ['required', 'string', 'regex:/^[a-zA-Z0-9_-]{8,64}$/'],
+            'chunk_index' => 'required|integer|min:0',
+            'total_chunks' => 'required|integer|min:1|max:2000',
+            'filename' => 'required|string|max:255',
+            'total_size' => 'required|integer|min:1|max:' . $maxFileBytes,
+            'chunk' => 'required|file',
+        ]);
+
+        $chunkIndex = (int) $validated['chunk_index'];
+        $totalChunks = (int) $validated['total_chunks'];
+        $originalName = basename($validated['filename']);
+        $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+
+        if ($chunkIndex >= $totalChunks) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Indeks potongan berkas tidak valid.'
+            ], 422);
+        }
+
+        if (!in_array($extension, ['xlsx', 'csv'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Format file tidak didukung. Harus berupa .xlsx atau .csv'
+            ], 422);
+        }
+
+        $ownerScope = (string) (Auth::guard('admin')->id() ?? session()->getId());
+        $uploadKey = hash('sha256', $ownerScope . '|' . $validated['upload_id']);
+        $chunkDir = 'temp-imports/chunks/' . $uploadKey;
+
+        if ($chunkIndex === 0) {
+            Storage::deleteDirectory($chunkDir);
+        }
+
+        Storage::makeDirectory($chunkDir);
+        Storage::putFileAs($chunkDir, $request->file('chunk'), "chunk_{$chunkIndex}.part");
+
+        if ($chunkIndex < $totalChunks - 1) {
+            return response()->json([
+                'success' => true,
+                'completed' => false,
+                'chunk_index' => $chunkIndex,
+            ]);
+        }
+
+        // Verify all chunks exist before assembling
+        for ($i = 0; $i < $totalChunks; $i++) {
+            if (!Storage::exists("{$chunkDir}/chunk_{$i}.part")) {
+                Storage::deleteDirectory($chunkDir);
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Potongan berkas tidak lengkap. Silakan unggah ulang.'
+                ], 422);
+            }
+        }
+
+        Storage::makeDirectory('temp-imports');
+        $storedPath = 'temp-imports/' . Str::random(40) . '.' . $extension;
+        $finalFullPath = Storage::path($storedPath);
+
+        $out = @fopen($finalFullPath, 'wb');
+        if ($out === false) {
+            Storage::deleteDirectory($chunkDir);
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal membuat berkas sementara di server.'
+            ], 500);
+        }
+
+        $writtenBytes = 0;
+        try {
+            for ($i = 0; $i < $totalChunks; $i++) {
+                $partFullPath = Storage::path("{$chunkDir}/chunk_{$i}.part");
+                $in = @fopen($partFullPath, 'rb');
+                if ($in === false) {
+                    throw new \RuntimeException("Gagal membaca potongan ke-{$i}.");
+                }
+
+                try {
+                    $copied = stream_copy_to_stream($in, $out);
+                    if ($copied === false) {
+                        throw new \RuntimeException("Gagal menggabungkan potongan ke-{$i}.");
+                    }
+                    $writtenBytes += $copied;
+                    if ($writtenBytes > $maxFileBytes) {
+                        throw new \OverflowException('Ukuran total berkas melebihi batas maksimal yang diizinkan.');
+                    }
+                } finally {
+                    fclose($in);
+                }
+            }
+        } catch (\OverflowException $e) {
+            fclose($out);
+            $out = null;
+            Storage::delete($storedPath);
+            Storage::deleteDirectory($chunkDir);
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage()
+            ], 422);
+        } catch (\Throwable $e) {
+            fclose($out);
+            $out = null;
+            Storage::delete($storedPath);
+            Storage::deleteDirectory($chunkDir);
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menggabungkan berkas: ' . $e->getMessage()
+            ], 500);
+        } finally {
+            if (is_resource($out)) {
+                fclose($out);
+            }
+        }
+
+        Storage::deleteDirectory($chunkDir);
+
+        return $this->finalizeUploadedImport($storedPath, $originalName, true);
+    }
+
+    /**
+     * Finalize a newly stored import file: stream-extract to .ndjson, inspect row count,
+     * clean up old/stale temp files, initialize disk chunk state, and update lightweight session metadata.
+     */
+    private function finalizeUploadedImport(string $storedPath, string $originalName, bool $includeCompletedFlag = false)
+    {
+        // Clean up previous session temp files & opportunistically sweep >24h orphans
+        $previousTempPath = session('last_import_path');
+        if ($previousTempPath && $previousTempPath !== $storedPath) {
+            \App\Imports\SpreadsheetRowStore::cleanup($previousTempPath);
+        }
+        \App\Imports\SpreadsheetRowStore::sweepStaleFiles();
+
+        $fullPath = Storage::path($storedPath);
+        $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION) ?: pathinfo($storedPath, PATHINFO_EXTENSION));
         $ndjsonPath = \App\Imports\SpreadsheetRowStore::ndjsonRelativePath($storedPath);
-        $ndjsonFullPath = \Illuminate\Support\Facades\Storage::path($ndjsonPath);
+        $ndjsonFullPath = Storage::path($ndjsonPath);
 
         try {
             // Stream-extract spreadsheet rows once to a line-indexed .ndjson file
@@ -733,13 +867,19 @@ class DataPlpsController extends Controller
             // Initialize disk-backed chunk state
             \App\Imports\ImportChunkState::forTempPath($storedPath)->initialize();
 
-            return response()->json([
+            $payload = [
                 'success' => true,
                 'temp_path' => $storedPath,
                 'total_rows' => $totalRows,
                 'filename' => $originalName,
-            ]);
-        } catch (\Exception $e) {
+            ];
+
+            if ($includeCompletedFlag) {
+                $payload['completed'] = true;
+            }
+
+            return response()->json($payload);
+        } catch (\Throwable $e) {
             \App\Imports\SpreadsheetRowStore::cleanup($storedPath);
 
             return response()->json([
@@ -754,6 +894,8 @@ class DataPlpsController extends Controller
      */
     public function processChunk(Request $request)
     {
+        $this->configureImportRuntime();
+
         $request->validate([
             'temp_path' => 'required|string',
             'mode' => 'required|in:validate,import',
@@ -824,6 +966,9 @@ class DataPlpsController extends Controller
             $readResult = \App\Imports\SpreadsheetRowStore::readChunkWithFallback($tempPath, $offset, $limit);
             $chunkCollection = $readResult['rows'];
             $highestRow = $readResult['highest_row'];
+
+            // Never store processedKeys in the DB session
+            session()->forget('import_processed_keys');
 
             $trueHighestRow = $totalDataRows > 0 ? $totalDataRows + 1 : $highestRow;
             $isLastChunk = ($offset + $limit > $trueHighestRow);
@@ -912,6 +1057,9 @@ class DataPlpsController extends Controller
      */
     public function showConfirmImport()
     {
+        $this->configureImportRuntime();
+        session()->forget('import_processed_keys');
+
         $rowCount = session('import_row_count', 0);
         $storedPath = session('last_import_path');
         $originalName = session('last_import_filename', 'file.xlsx');
@@ -957,6 +1105,8 @@ class DataPlpsController extends Controller
      */
     public function confirmImport(Request $request)
     {
+        $this->configureImportRuntime();
+
         $storedPath = session('last_import_path');
         $originalName = session('last_import_filename', 'file.xlsx');
 
@@ -978,7 +1128,7 @@ class DataPlpsController extends Controller
 
             // Clean up
             \App\Imports\SpreadsheetRowStore::cleanup($storedPath);
-            session()->forget(['last_import_path', 'last_import_filename', 'import_row_count']);
+            session()->forget(['last_import_path', 'last_import_filename', 'import_row_count', 'import_processed_keys', 'import_valid_row_count']);
 
             return redirect('/input-data')
                 ->with('success', "{$importer->validRowCount} data berhasil diimport ke database!")
@@ -987,6 +1137,94 @@ class DataPlpsController extends Controller
         } catch (\Exception $e) {
             return redirect('/input-data')->with('error', 'Gagal menyimpan data: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Raise PHP memory & execution limits for large Excel imports when allowed by the runtime.
+     */
+    private function configureImportRuntime(): void
+    {
+        $memoryLimit = config('import.memory_limit', '512M');
+        if (is_string($memoryLimit) && $memoryLimit !== '') {
+            @ini_set('memory_limit', $memoryLimit);
+        }
+
+        $maxExecutionTime = (int) config('import.max_execution_time', 300);
+        if ($maxExecutionTime >= 0) {
+            @set_time_limit($maxExecutionTime);
+        }
+    }
+
+    private function maxImportFileSizeKb(): int
+    {
+        return max(1, (int) config('import.max_file_size_mb', 50)) * 1024;
+    }
+
+    private function maxImportFileSizeBytes(): int
+    {
+        return $this->maxImportFileSizeKb() * 1024;
+    }
+
+    /**
+     * Determine a safe binary upload chunk size (in bytes) that always fits
+     * within the active PHP upload_max_filesize and post_max_size limits.
+     */
+    private function resolveSafeUploadChunkBytes(): int
+    {
+        $configuredBytes = max(64, (int) config('import.upload_chunk_size_kb', 1024)) * 1024;
+        $limits = [];
+
+        $uploadMax = $this->parseIniBytes(ini_get('upload_max_filesize') ?: null);
+        if ($uploadMax > 0) {
+            $limits[] = $uploadMax;
+        }
+
+        $postMax = $this->parseIniBytes(ini_get('post_max_size') ?: null);
+        if ($postMax > 0) {
+            $limits[] = $postMax;
+        }
+
+        if (empty($limits)) {
+            return $configuredBytes;
+        }
+
+        $serverLimit = min($limits);
+        // Leave headroom for multipart/form-data overhead (headers + form fields)
+        $safeServerBudget = (int) floor($serverLimit * 0.7);
+        $safeServerBudget = min($safeServerBudget, max(64 * 1024, $serverLimit - 65536));
+
+        return max(64 * 1024, min($configuredBytes, $safeServerBudget));
+    }
+
+    /**
+     * Convert PHP ini shorthand byte values (e.g. "2M", "8M", "512K", "1G") into bytes.
+     * Returns 0 when unlimited ("0" or "-1") or empty.
+     */
+    private function parseIniBytes(?string $value): int
+    {
+        if ($value === null) {
+            return 0;
+        }
+
+        $trimmed = trim($value);
+        if ($trimmed === '' || $trimmed === '0' || $trimmed === '-1') {
+            return 0;
+        }
+
+        if (!preg_match('/^(\d+(?:\.\d+)?)\s*([kmgt])?b?$/i', $trimmed, $matches)) {
+            return 0;
+        }
+
+        $number = (float) $matches[1];
+        $unit = strtolower($matches[2] ?? '');
+
+        return match ($unit) {
+            'k' => (int) round($number * 1024),
+            'm' => (int) round($number * 1024 * 1024),
+            'g' => (int) round($number * 1024 * 1024 * 1024),
+            't' => (int) round($number * 1024 * 1024 * 1024 * 1024),
+            default => (int) round($number),
+        };
     }
 
     /**
@@ -999,21 +1237,164 @@ class DataPlpsController extends Controller
 
     /**
      * Export data to Excel based on filters.
+     *
+     * The .xlsx file is generated in the background (queue) so a big dataset
+     * never blocks the HTTP request and never hits the request timeout /
+     * memory limit again. The user is redirected (or gets JSON) immediately
+     * and can download the finished file from "Riwayat Export".
      */
     public function exportExcel(Request $request)
     {
-        // Apply default filter if no filters are selected (first load behavior)
-        if (!$request->has('program_id') && !$request->has('sub_program_id') && !$request->has('fakultas_id') && !$request->has('prodi_id') && !$request->has('penyelenggara') && !$request->has('mitra_id') && !$request->has('semester_ta') && !$request->has('tahun_ajaran')) {
-            $defaultSemesterTa = DataPlps::select('semester_ta')->distinct()->orderBy('semester_ta', 'desc')->limit(5)->pluck('semester_ta')->toArray();
-            $request->merge(['semester_ta' => $defaultSemesterTa]);
+        $filters = $this->resolveExportFilters($request);
+        $disk = config('export.disk', 'public');
+
+        $filename = 'data_mahasiswa_mbkm_' . now()->format('Ymd_His') . '.xlsx';
+        $path = 'exports/' . $filename;
+
+        // 1. Track the export so the UI can show the progress + download link.
+        $history = ExportHistory::create([
+            'admin_id' => Auth::guard('admin')->id(),
+            'filename' => $filename,
+            'path' => $path,
+            'disk' => $disk,
+            'format' => 'xlsx',
+            'status' => ExportHistory::STATUS_QUEUED,
+            'total_rows' => DataPlpsFilter::apply(DataPlps::query(), $filters)->count(),
+            'filters' => $filters,
+        ]);
+
+        // Exports triggered from the current browser session (also for guests).
+        $request->session()->push('export_history_ids', $history->id);
+
+        // 2. Queue job: file dibuat di background, request langsung selesai.
+        GenerateMahasiswaMbkmExport::dispatch($history->id, $filters);
+
+        $message = 'Proses export sedang berjalan di latar belakang. File akan siap dalam beberapa saat dan dapat diunduh melalui halaman Riwayat Export.';
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'success' => true,
+                'message' => $message,
+                'export' => [
+                    'id' => $history->id,
+                    'filename' => $history->filename,
+                    'status' => $history->status,
+                ],
+                'history_url' => route('export.history'),
+            ], 202);
         }
 
-        $query = DataPlps::query();
-        $this->applyEloquentFilters($query, $request);
-        $query->with(['program', 'subProgram', 'mahasiswa.prodi.fakultas', 'kegiatan', 'mitra']);
-        
-        return Excel::download(new \App\Exports\DataPlpsExport($query), 'data_mahasiswa_mbkm.xlsx');
+        return back()->with('success', $message);
     }
+
+    /**
+     * List of exports (status + download links) for the current admin/session.
+     */
+    public function exportHistory(Request $request)
+    {
+        $exports = ExportHistory::query()
+            ->visibleTo(Auth::guard('admin')->id(), (array) $request->session()->get('export_history_ids', []))
+            ->orderByDesc('id')
+            ->paginate(15);
+
+        return view('export-history', [
+            'exports' => $exports,
+            'hasPendingExport' => $exports->contains(fn (ExportHistory $export) => $export->isPending()),
+        ]);
+    }
+
+    /**
+     * Download a finished export.
+     */
+    public function downloadExport(Request $request, ExportHistory $exportHistory)
+    {
+        $adminId = Auth::guard('admin')->id();
+        $sessionIds = (array) $request->session()->get('export_history_ids', []);
+
+        $isOwner = $adminId && (int) $exportHistory->admin_id === (int) $adminId;
+        abort_unless($isOwner || in_array($exportHistory->id, $sessionIds), 403, 'Anda tidak berhak mengunduh file export ini.');
+
+        abort_unless($exportHistory->isCompleted(), 409, 'File export belum selesai diproses.');
+
+        $disk = Storage::disk($exportHistory->disk);
+        abort_unless($disk->exists($exportHistory->path), 404, 'File export tidak ditemukan, silakan jalankan export ulang.');
+
+        return $disk->download($exportHistory->path, $exportHistory->filename);
+    }
+
+    /**
+     * Hapus seluruh riwayat export milik admin/sesi ini beserta file hasil
+     * export-nya (disk). Dipakai tombol "Hapus Semua Riwayat".
+     */
+    public function clearExportHistory(Request $request)
+    {
+        $adminId = Auth::guard('admin')->id();
+        $sessionIds = (array) $request->session()->get('export_history_ids', []);
+
+        $exports = ExportHistory::query()
+            ->visibleTo($adminId, $sessionIds)
+            ->get();
+
+        $deletedFiles = 0;
+
+        foreach ($exports as $export) {
+            if (!$export->path) {
+                continue;
+            }
+
+            $disk = Storage::disk($export->disk);
+
+            if ($disk->exists($export->path)) {
+                $disk->delete($export->path);
+                $deletedFiles++;
+            }
+        }
+
+        $deletedExports = $exports->count();
+
+        ExportHistory::query()
+            ->visibleTo($adminId, $sessionIds)
+            ->delete();
+
+        // Id yang sudah dihapus jangan tertinggal di session.
+        $request->session()->forget('export_history_ids');
+
+        $message = $deletedExports > 0
+            ? $deletedExports . ' riwayat export dihapus' . ($deletedFiles > 0 ? " beserta {$deletedFiles} file." : '.')
+            : 'Tidak ada riwayat export yang perlu dihapus.';
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'success' => true,
+                'message' => $message,
+                'deleted' => $deletedExports,
+                'deleted_files' => $deletedFiles,
+            ]);
+        }
+
+        return redirect()->route('export.history')->with('success', $message);
+    }
+
+    /**
+     * Filters used by the export: current dashboard filters, or the default
+     * "5 semester terbaru" selection when the user has not filtered anything.
+     */
+    private function resolveExportFilters(Request $request): array
+    {
+        $filters = DataPlpsFilter::only($request->all());
+
+        if (!DataPlpsFilter::hasAny($filters)) {
+            $filters['semester_ta'] = DataPlps::select('semester_ta')
+                ->distinct()
+                ->orderBy('semester_ta', 'desc')
+                ->limit(5)
+                ->pluck('semester_ta')
+                ->toArray();
+        }
+
+        return $filters;
+    }
+
 
     /**
      * Export data to PDF (HTML view printable) based on filters.

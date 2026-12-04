@@ -674,18 +674,94 @@ function closeExportModal() {
     document.getElementById('exportModalOverlay').classList.remove('show');
 }
 
+/**
+ * Modal pemberitahuan setelah export Excel di-queue.
+ * Menampilkan info bahwa file akan tersedia di halaman Riwayat Export,
+ * lengkap dengan tombol navigasi ke halaman tersebut.
+ */
+function showExportQueuedModal(data) {
+    const overlay = document.getElementById('exportQueuedOverlay');
+    if (!overlay) return;
+
+    const link = document.getElementById('exportQueuedHistoryLink');
+    if (link && data && data.history_url) {
+        link.href = data.history_url;
+    }
+
+    const message = document.getElementById('exportQueuedMessage');
+    if (message && data && data.message) {
+        message.textContent = data.message;
+    }
+
+    const filename = document.getElementById('exportQueuedFilename');
+    if (filename) {
+        const name = (data && data.export && data.export.filename) ? data.export.filename : '';
+        filename.textContent = name ? 'File: ' + name : '';
+        filename.style.display = name ? '' : 'none';
+    }
+
+    overlay.classList.add('show');
+}
+
+function closeExportQueuedModal() {
+    document.getElementById('exportQueuedOverlay')?.classList.remove('show');
+}
+
 function doExport(type) {
     // Use current checkbox state (same as AJAX filters), NOT window.location.search
     // This ensures export respects filters applied via AJAX without page reload
     const params = getActiveFilterParams();
-    const qs = params.toString() ? '?' + params.toString() : '';
-    if (type === 'excel') {
-        window.location.href = '/api/export-excel' + qs;
-    } else {
+
+    if (type === 'pdf') {
+        const qs = params.toString() ? '?' + params.toString() : '';
         window.open('/api/export-pdf' + qs, '_blank');
+        closeExportModal();
+        return;
     }
-    closeExportModal();
+
+    // === Excel: asynchronous export through the queue ===
+    const btn = document.getElementById('exportExcelBtn');
+    const originalBtnHtml = btn ? btn.innerHTML : '';
+
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin" style="font-size:24px;margin-bottom:8px;display:block"></i> Memproses...';
+    }
+
+    fetch('/api/export-excel', {
+        method: 'POST',
+        headers: {
+            'Accept': 'application/json',
+            'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content
+        },
+        body: params
+    })
+    .then(async res => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw data;
+        return data;
+    })
+    .then(data => {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = originalBtnHtml;
+        }
+
+        // Tutup modal export, lalu tampilkan pemberitahuan (tanpa toast).
+        closeExportModal();
+        showExportQueuedModal(data);
+    })
+    .catch(err => {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = originalBtnHtml;
+        }
+
+        closeExportModal();
+        showDashboardErrorModal('Export Gagal', err.message || 'Terjadi kesalahan saat memulai proses export.');
+    });
 }
+
 
 // Attach globally since they are used via HTML onclick
 
@@ -706,6 +782,8 @@ window.saveEdit = saveEdit;
 window.openExportModal = openExportModal;
 window.closeExportModal = closeExportModal;
 window.doExport = doExport;
+window.closeExportQueuedModal = closeExportQueuedModal;
+window.showExportQueuedModal = showExportQueuedModal;
 
 // Export AJAX dashboard refresh functions so they can be called from
 // inline <script> blocks in Blade (ES module scope boundary fix)

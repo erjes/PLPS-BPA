@@ -1,6 +1,7 @@
 import {
     CHUNK_SIZE,
     ChunkRequestError,
+    isRetryableError,
     parseErrorResponse,
     runChunkedRequest,
 } from './import-chunk-runner.js';
@@ -66,8 +67,110 @@ function formatSize(bytes) {
     return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
+function generateUploadId() {
+    const rand = Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+    return `upl_${Date.now().toString(36)}_${rand}`.slice(0, 48);
+}
+
+async function sendUploadChunkWithRetry(url, formData, csrfToken, chunkLabel, maxAttempts = 3) {
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                body: formData,
+                headers: {
+                    'Accept': 'application/json',
+                    'X-CSRF-TOKEN': csrfToken,
+                },
+            });
+
+            if (!response.ok) {
+                if (response.status === 413) {
+                    throw new ChunkRequestError(
+                        'Ukuran potongan file ditolak oleh server (413 Content Too Large). Periksa batas post_max_size / client_max_body_size server.',
+                        { status: 413, retryable: false }
+                    );
+                }
+                if (response.status === 419) {
+                    throw new ChunkRequestError(
+                        'Sesi halaman telah habis (CSRF Token kedaluwarsa). Silakan muat ulang halaman lalu coba unggah kembali.',
+                        { status: 419, retryable: false }
+                    );
+                }
+                await parseErrorResponse(response, `saat mengunggah ${chunkLabel}`);
+            }
+
+            return await response.json();
+        } catch (err) {
+            lastError = err;
+            if (!isRetryableError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+        }
+    }
+    throw lastError;
+}
+
+async function uploadFileInChunks(file, elements) {
+    const config = window.InputConfig || {};
+    const chunkSize = Math.max(64 * 1024, Number(config.uploadChunkSizeBytes) || (1024 * 1024));
+    const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+    const uploadId = generateUploadId();
+    const uploadChunkRoute = config.uploadChunkRoute || config.uploadRoute;
+
+    elements.progressTitle.textContent = 'Mengunggah Berkas...';
+
+    let finalData = null;
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * chunkSize;
+        const end = Math.min(start + chunkSize, file.size);
+        const chunkBlob = file.slice(start, end);
+        const chunkLabel = totalChunks > 1
+            ? `bagian ${chunkIndex + 1} dari ${totalChunks}`
+            : 'berkas';
+
+        const percentBefore = Math.floor((chunkIndex / totalChunks) * 100);
+        elements.progressBar.style.width = `${percentBefore}%`;
+        elements.progressPercent.textContent = `${percentBefore}%`;
+        elements.progressStatus.textContent = totalChunks > 1
+            ? `Mengunggah berkas (${chunkLabel})...`
+            : 'Mengunggah & mengekstrak berkas di server...';
+
+        const formData = new FormData();
+        formData.append('chunk', chunkBlob, `part_${chunkIndex}.bin`);
+        formData.append('upload_id', uploadId);
+        formData.append('chunk_index', String(chunkIndex));
+        formData.append('total_chunks', String(totalChunks));
+        formData.append('filename', file.name);
+        formData.append('total_size', String(file.size));
+        formData.append('_token', config.csrfToken);
+
+        const data = await sendUploadChunkWithRetry(uploadChunkRoute, formData, config.csrfToken, chunkLabel);
+
+        if (!data || !data.success) {
+            throw new ChunkRequestError(
+                (data && data.message) || 'Gagal mengunggah potongan berkas.',
+                { status: 422, retryable: false }
+            );
+        }
+
+        const percentAfter = Math.floor(((chunkIndex + 1) / totalChunks) * 100);
+        elements.progressBar.style.width = `${percentAfter}%`;
+        elements.progressPercent.textContent = `${percentAfter}%`;
+
+        if (chunkIndex === totalChunks - 1) {
+            finalData = data;
+        }
+    }
+
+    return finalData;
+}
+
 if (uploadForm) {
-    uploadForm.addEventListener('submit', function(e) {
+    uploadForm.addEventListener('submit', async function(e) {
         e.preventDefault();
 
         const file = fileInput.files[0];
@@ -75,49 +178,46 @@ if (uploadForm) {
 
         pendingResumeState = null;
 
+        const config = window.InputConfig || {};
+        const maxSize = Number(config.maxFileSizeBytes) || (50 * 1024 * 1024);
+        const maxSizeMb = Number(config.maxFileSizeMb) || Math.round(maxSize / (1024 * 1024));
+
         const progressModal = document.getElementById('progressModal');
         const progressTitle = document.getElementById('progressTitle');
         const progressStatus = document.getElementById('progressStatus');
         const progressBar = document.getElementById('progressBar');
         const progressPercent = document.getElementById('progressPercent');
 
-        progressModal.style.display = 'flex';
-        progressTitle.textContent = 'Memvalidasi Data...';
-        progressStatus.textContent = 'Mengunggah & mengekstrak berkas di server...';
-        progressBar.style.width = '0%';
-        progressPercent.textContent = '0%';
-
-        const maxSize = 10 * 1024 * 1024;
-        if (file.size > maxSize) {
-            progressModal.style.display = 'none';
-            showGenericError(`Ukuran file terlalu besar (${formatSize(file.size)}). Maksimal ukuran file adalah 10 MB.`, false);
+        const ext = (file.name.split('.').pop() || '').toLowerCase();
+        if (ext !== 'xlsx' && ext !== 'csv') {
+            showGenericError('Format file tidak didukung. Harus berupa .xlsx atau .csv.', false);
             return;
         }
 
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('_token', window.InputConfig.csrfToken);
+        if (file.size <= 0) {
+            showGenericError('File yang dipilih kosong (0 B).', false);
+            return;
+        }
 
-        fetch(window.InputConfig.uploadRoute, {
-            method: 'POST',
-            body: formData,
-            headers: {
-                'Accept': 'application/json',
-            },
-        })
-        .then(response => {
-            if (!response.ok) {
-                if (response.status === 413) {
-                    throw new ChunkRequestError(
-                        'Ukuran file terlalu besar (Content Too Large). Konfigurasi server PHP (post_max_size / upload_max_filesize) Anda menolak file ini.',
-                        { status: 413, retryable: false }
-                    );
-                }
-                return parseErrorResponse(response, 'saat mengunggah berkas');
-            }
-            return response.json();
-        })
-        .then(data => {
+        if (file.size > maxSize) {
+            showGenericError(`Ukuran file terlalu besar (${formatSize(file.size)}). Maksimal ukuran file adalah ${maxSizeMb} MB.`, false);
+            return;
+        }
+
+        progressModal.style.display = 'flex';
+        progressTitle.textContent = 'Mengunggah Berkas...';
+        progressStatus.textContent = 'Menyiapkan unggahan berkas ke server...';
+        progressBar.style.width = '0%';
+        progressPercent.textContent = '0%';
+
+        try {
+            const data = await uploadFileInChunks(file, {
+                progressTitle,
+                progressStatus,
+                progressBar,
+                progressPercent,
+            });
+
             if (!data || !data.success) {
                 throw new ChunkRequestError((data && data.message) || 'Gagal mengunggah berkas.', { status: 422 });
             }
@@ -129,16 +229,20 @@ if (uploadForm) {
                 throw new ChunkRequestError('Berkas Excel tidak memiliki baris data (kosong).', { status: 422 });
             }
 
-            startValidationFrom(tempPath, 2, CHUNK_SIZE, totalRows, []);
-        })
-        .catch(err => {
+            progressTitle.textContent = 'Memvalidasi Data...';
+            progressBar.style.width = '0%';
+            progressPercent.textContent = '0%';
+
+            const rowChunkSize = Math.max(100, Number(config.rowChunkSize) || CHUNK_SIZE);
+            startValidationFrom(tempPath, 2, rowChunkSize, totalRows, []);
+        } catch (err) {
             progressModal.style.display = 'none';
             let errMsg = (err && err.message) ? err.message : 'Terjadi kesalahan koneksi saat mengunggah berkas.';
             if (errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError')) {
-                errMsg = 'Koneksi terputus. Hal ini biasanya terjadi jika file Excel terlalu besar melebihi batas konfigurasi PHP (post_max_size / upload_max_filesize) atau jaringan server terganggu.';
+                errMsg = 'Koneksi ke server terputus saat mengunggah berkas. Pastikan server aplikasi masih berjalan lalu coba lagi.';
             }
             showGenericError(errMsg, false);
-        });
+        }
     });
 }
 
