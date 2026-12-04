@@ -694,39 +694,59 @@ class DataPlpsController extends Controller
         $storedPath = $request->file('file')->store('temp-imports');
 
         $fullPath = \Illuminate\Support\Facades\Storage::path($storedPath);
+        $ndjsonPath = \App\Imports\SpreadsheetRowStore::ndjsonRelativePath($storedPath);
+        $ndjsonFullPath = \Illuminate\Support\Facades\Storage::path($ndjsonPath);
 
         try {
-            // Read total row count using PhpSpreadsheet listWorksheetInfo (ultra-lightweight, does not load cells)
-            $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
-            $info = $reader->listWorksheetInfo($fullPath);
-            
-            $highestRow = 0;
-            if (!empty($info) && isset($info[0]['totalRows'])) {
-                $highestRow = $info[0]['totalRows'];
-            }
-            
-            $totalRows = max(0, $highestRow - 1); // Row 1 is header
+            // Stream-extract spreadsheet rows once to a line-indexed .ndjson file
+            // so subsequent chunk requests take milliseconds and <5MB RAM.
+            $extractedRows = \App\Imports\SpreadsheetRowStore::extractToNdjson($fullPath, $ndjsonFullPath, $extension);
 
-            // Save metadata to session
+            if ($extractedRows !== null) {
+                $totalRows = $extractedRows;
+            } else {
+                // Fallback to PhpSpreadsheet if file has uncached formulas or unsupported structure
+                $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
+                $info = $reader->listWorksheetInfo($fullPath);
+
+                $highestRow = 0;
+                if (!empty($info) && isset($info[0]['totalRows'])) {
+                    $highestRow = $info[0]['totalRows'];
+                }
+
+                $totalRows = max(0, $highestRow - 1); // Row 1 is header
+            }
+
+            // Save lightweight metadata to session (never store processedKeys in session)
             session([
                 'last_import_path' => $storedPath,
                 'last_import_filename' => $originalName,
-                'import_row_count' => $totalRows
+                'import_row_count' => $totalRows,
             ]);
+            session()->forget(['import_processed_keys', 'import_valid_row_count', 'last_completed_import_path']);
 
-            // Reset processedKeys in session
-            session()->forget('import_processed_keys');
+            // Initialize disk-backed chunk state
+            \App\Imports\SpreadsheetRowStore::saveState($storedPath, [
+                'validate_processed_keys' => [],
+                'validate_valid_count' => 0,
+                'validate_last_offset' => 0,
+                'import_processed_keys' => [],
+                'import_valid_count' => 0,
+                'import_last_offset' => 0,
+            ]);
 
             return response()->json([
                 'success' => true,
                 'temp_path' => $storedPath,
                 'total_rows' => $totalRows,
-                'filename' => $originalName
+                'filename' => $originalName,
             ]);
         } catch (\Exception $e) {
+            \App\Imports\SpreadsheetRowStore::cleanup($storedPath);
+
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal membaca berkas: ' . $e->getMessage()
+                'message' => 'Gagal membaca berkas: ' . $e->getMessage(),
             ], 500);
         }
     }
@@ -740,7 +760,7 @@ class DataPlpsController extends Controller
             'temp_path' => 'required|string',
             'mode' => 'required|in:validate,import',
             'offset' => 'required|integer|min:2',
-            'limit' => 'required|integer|min:1'
+            'limit' => 'required|integer|min:1|max:5000',
         ]);
 
         $tempPath = $request->temp_path;
@@ -748,72 +768,115 @@ class DataPlpsController extends Controller
         $limit = (int) $request->limit;
         $mode = $request->mode; // 'validate' or 'import'
 
-        if (!$tempPath || !\Illuminate\Support\Facades\Storage::exists($tempPath)) {
+        if (!\App\Imports\SpreadsheetRowStore::isSafeTempPath($tempPath)) {
             return response()->json([
                 'success' => false,
-                'message' => 'File import tidak ditemukan. Silakan upload ulang.'
+                'message' => 'Path file import tidak valid.',
             ], 400);
         }
 
-        $fullPath = \Illuminate\Support\Facades\Storage::path($tempPath);
+        // Idempotent handling if the final import chunk succeeded before a network drop and was retried
+        if ($mode === 'import' && session('last_completed_import_path') === $tempPath && !\Illuminate\Support\Facades\Storage::exists($tempPath)) {
+            return response()->json([
+                'success' => true,
+                'errors' => [],
+                'valid_count' => 0,
+                'already_processed' => true,
+            ]);
+        }
+
+        if (!\Illuminate\Support\Facades\Storage::exists($tempPath)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'File import tidak ditemukan. Silakan upload ulang.',
+            ], 400);
+        }
 
         try {
-            // Read specific chunk using custom filter
-            $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
-            $reader->setReadDataOnly(true);
-            
-            $chunkFilter = new \App\Imports\ChunkReadFilter($offset, $limit);
-            $reader->setReadFilter($chunkFilter);
-            
-            $spreadsheet = $reader->load($fullPath);
-            $worksheet = $spreadsheet->getActiveSheet();
-            $highestRow = $worksheet->getHighestRow();
+            $state = \App\Imports\SpreadsheetRowStore::loadState($tempPath);
 
-            // Build a collection of row data: A to N (14 columns)
-            $chunkCollection = collect();
-            for ($rowNum = $offset; $rowNum < $offset + $limit; $rowNum++) {
-                if ($rowNum > $highestRow) break;
-                
-                $rowValues = [];
-                for ($col = 1; $col <= 14; $col++) {
-                    $rowValues[] = $worksheet->getCellByColumnAndRow($col, $rowNum)->getValue();
+            if ($mode === 'validate') {
+                if ($offset === 2) {
+                    $state['validate_processed_keys'] = [];
+                    $state['validate_valid_count'] = 0;
+                    $state['validate_last_offset'] = 0;
                 }
-                $chunkCollection->put($rowNum, $rowValues);
-            }
-
-            // Free memory
-            $spreadsheet->disconnectWorksheets();
-            unset($spreadsheet, $worksheet);
-
-            // Load processedKeys from session
-            if ($offset == 2) {
-                session()->forget(['import_processed_keys', 'import_valid_row_count']);
-                $processedKeys = [];
+                $processedKeys = $state['validate_processed_keys'];
             } else {
-                $processedKeys = session('import_processed_keys', []);
+                // Idempotent retry protection: skip chunks already committed to DB
+                if ($offset <= (int) $state['import_last_offset']) {
+                    return response()->json([
+                        'success' => true,
+                        'errors' => [],
+                        'valid_count' => 0,
+                        'already_processed' => true,
+                    ]);
+                }
+                $processedKeys = $state['import_processed_keys'];
             }
 
-            $totalDataRows = session('import_row_count', 0);
+            $ndjsonPath = \App\Imports\SpreadsheetRowStore::ndjsonRelativePath($tempPath);
+            $highestRow = 0;
+
+            if (\Illuminate\Support\Facades\Storage::exists($ndjsonPath)) {
+                $chunkCollection = \App\Imports\SpreadsheetRowStore::readChunk(
+                    \Illuminate\Support\Facades\Storage::path($ndjsonPath),
+                    $offset,
+                    $limit
+                );
+            } else {
+                // Fallback: read specific chunk using PhpSpreadsheet ChunkReadFilter
+                $fullPath = \Illuminate\Support\Facades\Storage::path($tempPath);
+                $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
+                $reader->setReadDataOnly(true);
+
+                $chunkFilter = new \App\Imports\ChunkReadFilter($offset, $limit);
+                $reader->setReadFilter($chunkFilter);
+
+                $spreadsheet = $reader->load($fullPath);
+                $worksheet = $spreadsheet->getActiveSheet();
+                $highestRow = $worksheet->getHighestRow();
+
+                $chunkCollection = collect();
+                for ($rowNum = $offset; $rowNum < $offset + $limit; $rowNum++) {
+                    if ($rowNum > $highestRow) {
+                        break;
+                    }
+
+                    $rowValues = [];
+                    for ($col = 1; $col <= 14; $col++) {
+                        $rowValues[] = $worksheet->getCellByColumnAndRow($col, $rowNum)->getValue();
+                    }
+                    $chunkCollection->put($rowNum, $rowValues);
+                }
+
+                $spreadsheet->disconnectWorksheets();
+                unset($spreadsheet, $worksheet);
+            }
+
+            $totalDataRows = (int) session('import_row_count', 0);
             $trueHighestRow = $totalDataRows > 0 ? $totalDataRows + 1 : $highestRow;
             $isLastChunk = ($offset + $limit > $trueHighestRow);
 
             if ($chunkCollection->isEmpty()) {
                 if ($mode === 'import' && $isLastChunk) {
-                    $totalCount = session('import_valid_row_count', 0);
+                    $totalCount = (int) $state['import_valid_count'];
                     \App\Models\ImportHistory::create([
                         'filename' => session('last_import_filename', 'file.xlsx'),
                         'admin_id' => \Illuminate\Support\Facades\Auth::guard('admin')->id(),
                         'rows_count' => $totalCount,
                     ]);
-                    \Illuminate\Support\Facades\Storage::delete($tempPath);
+                    \App\Imports\SpreadsheetRowStore::cleanup($tempPath);
                     session()->forget(['last_import_path', 'last_import_filename', 'import_row_count', 'import_processed_keys', 'import_valid_row_count']);
+                    session(['last_completed_import_path' => $tempPath]);
                     session()->flash('success', "{$totalCount} data berhasil diimport ke database!");
                     session()->flash('show_success_modal', true);
                 }
+
                 return response()->json([
                     'success' => true,
                     'errors' => [],
-                    'valid_count' => 0
+                    'valid_count' => 0,
                 ]);
             }
 
@@ -824,25 +887,34 @@ class DataPlpsController extends Controller
             try {
                 $importer->collection($chunkCollection);
             } catch (\Exception $e) {
-                // Even if exception is thrown, $importer->errors will contain row-level errors
+                // If unexpected DB/runtime exception happened without row-level errors, bubble it up
+                if (empty($importer->errors)) {
+                    throw $e;
+                }
             }
-
-            // Save updated processedKeys and accumulated validRowCount back to session
-            session(['import_processed_keys' => $importer->processedKeys]);
-            $currentValidCount = session('import_valid_row_count', 0) + $importer->validRowCount;
-            session(['import_valid_row_count' => $currentValidCount]);
 
             if ($mode === 'import' && !empty($importer->errors)) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Gagal menyimpan beberapa data: ' . implode(', ', $importer->errors)
+                    'message' => 'Gagal menyimpan beberapa data: ' . implode(', ', $importer->errors),
                 ], 422);
             }
 
+            // Persist updated state to disk (NOT session)
+            if ($mode === 'validate') {
+                $state['validate_processed_keys'] = $importer->processedKeys;
+                $state['validate_valid_count'] = (int) $state['validate_valid_count'] + $importer->validRowCount;
+                $state['validate_last_offset'] = $offset;
+            } else {
+                $state['import_processed_keys'] = $importer->processedKeys;
+                $state['import_valid_count'] = (int) $state['import_valid_count'] + $importer->validRowCount;
+                $state['import_last_offset'] = $offset;
+            }
+            \App\Imports\SpreadsheetRowStore::saveState($tempPath, $state);
+
             // If importing and this is the last chunk
             if ($mode === 'import' && $isLastChunk) {
-                // Record history using total valid rows imported
-                $totalCount = session('import_valid_row_count', isset($importer) ? $importer->validRowCount : 0);
+                $totalCount = (int) $state['import_valid_count'];
                 \App\Models\ImportHistory::create([
                     'filename' => session('last_import_filename', 'file.xlsx'),
                     'admin_id' => \Illuminate\Support\Facades\Auth::guard('admin')->id(),
@@ -850,8 +922,9 @@ class DataPlpsController extends Controller
                 ]);
 
                 // Clean up files and session
-                \Illuminate\Support\Facades\Storage::delete($tempPath);
+                \App\Imports\SpreadsheetRowStore::cleanup($tempPath);
                 session()->forget(['last_import_path', 'last_import_filename', 'import_row_count', 'import_processed_keys', 'import_valid_row_count']);
+                session(['last_completed_import_path' => $tempPath]);
 
                 // Flash success message for the next page load (redirect)
                 session()->flash('success', "{$totalCount} data berhasil diimport ke database!");
@@ -861,12 +934,12 @@ class DataPlpsController extends Controller
             return response()->json([
                 'success' => true,
                 'errors' => $importer->errors,
-                'valid_count' => $importer->validRowCount
+                'valid_count' => $importer->validRowCount,
             ]);
         } catch (\Exception $e) {
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal memproses data: ' . $e->getMessage()
+                'message' => 'Gagal memproses data: ' . $e->getMessage(),
             ], 500);
         }
     }
@@ -881,54 +954,65 @@ class DataPlpsController extends Controller
         $storedPath = session('last_import_path');
         $originalName = session('last_import_filename', 'file.xlsx');
 
-        if (!$storedPath || !$rowCount) {
+        if (!$storedPath || !$rowCount || !\App\Imports\SpreadsheetRowStore::isSafeTempPath($storedPath)) {
             return redirect('/input-data')->with('error', 'Tidak ada data untuk dikonfirmasi. Silakan upload ulang.');
         }
 
         // Build a lightweight preview from the stored file (raw rows, no DB writes, limited to first 50 rows).
         $previewRows = [];
         try {
-            $fullPath = \Illuminate\Support\Facades\Storage::path($storedPath);
-            
-            $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
-            $reader->setReadDataOnly(true);
-            
-            // Limit preview to the first 50 rows (rows 2 to 51)
-            $chunkFilter = new \App\Imports\ChunkReadFilter(2, 50);
-            $reader->setReadFilter($chunkFilter);
-            
-            $spreadsheet = $reader->load($fullPath);
-            $worksheet = $spreadsheet->getActiveSheet();
-            $highestRow = $worksheet->getHighestRow();
+            $ndjsonPath = \App\Imports\SpreadsheetRowStore::ndjsonRelativePath($storedPath);
 
-            for ($rowNum = 2; $rowNum <= min($highestRow, 51); $rowNum++) {
-                $rowValues = [];
-                for ($col = 1; $col <= 14; $col++) {
-                    $rowValues[] = $worksheet->getCellByColumnAndRow($col, $rowNum)->getValue();
+            if (\Illuminate\Support\Facades\Storage::exists($ndjsonPath)) {
+                $rawChunk = \App\Imports\SpreadsheetRowStore::readChunk(
+                    \Illuminate\Support\Facades\Storage::path($ndjsonPath),
+                    2,
+                    50
+                );
+            } else {
+                $fullPath = \Illuminate\Support\Facades\Storage::path($storedPath);
+                $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($fullPath);
+                $reader->setReadDataOnly(true);
+
+                $chunkFilter = new \App\Imports\ChunkReadFilter(2, 50);
+                $reader->setReadFilter($chunkFilter);
+
+                $spreadsheet = $reader->load($fullPath);
+                $worksheet = $spreadsheet->getActiveSheet();
+                $highestRow = $worksheet->getHighestRow();
+
+                $rawChunk = collect();
+                for ($rowNum = 2; $rowNum <= min($highestRow, 51); $rowNum++) {
+                    $rowValues = [];
+                    for ($col = 1; $col <= 14; $col++) {
+                        $rowValues[] = $worksheet->getCellByColumnAndRow($col, $rowNum)->getValue();
+                    }
+                    $rawChunk->put($rowNum, $rowValues);
                 }
 
-                $previewRows[] = [
-                    'excel_row'        => $rowNum,
-                    'program'          => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[0] ?? '')),
-                    'sub_program'      => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[1] ?? '')),
-                    'fakultas'         => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[2] ?? '')),
-                    'prodi'            => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[3] ?? '')),
-                    'nim'              => preg_replace('/[^0-9]/', '', $rowValues[4] ?? ''),
-                    'nama'             => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[5] ?? '')),
-                    'tahun_ajaran'     => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[6] ?? '')),
-                    'semester'         => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[7] ?? '')),
-                    'semester_ta'      => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[8] ?? '')),
-                    'kegiatan'         => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[9] ?? '')),
-                    'penyelenggara'    => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[10] ?? '')),
-                    'mitra'            => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[11] ?? '')),
-                    'dosen_pembimbing' => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[12] ?? '')),
-                    'sks'              => trim(preg_replace('/[\pZ\pC]+/u', ' ', $rowValues[13] ?? '')),
-                ];
+                $spreadsheet->disconnectWorksheets();
+                unset($spreadsheet, $worksheet);
             }
 
-            // Free memory
-            $spreadsheet->disconnectWorksheets();
-            unset($spreadsheet, $worksheet);
+            foreach ($rawChunk as $rowNum => $rowValues) {
+                $previewRows[] = [
+                    'excel_row'        => $rowNum,
+                    'program'          => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[0] ?? ''))),
+                    'sub_program'      => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[1] ?? ''))),
+                    'fakultas'         => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[2] ?? ''))),
+                    'prodi'            => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[3] ?? ''))),
+                    'nim'              => preg_replace('/[^0-9]/', '', (string) ($rowValues[4] ?? '')),
+                    'nama'             => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[5] ?? ''))),
+                    'tahun_ajaran'     => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[6] ?? ''))),
+                    'semester'         => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[7] ?? ''))),
+                    'semester_ta'      => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[8] ?? ''))),
+                    'kegiatan'         => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[9] ?? ''))),
+                    'penyelenggara'    => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[10] ?? ''))),
+                    'mitra'            => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[11] ?? ''))),
+                    'dosen_pembimbing' => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[12] ?? ''))),
+                    'sks'              => trim(preg_replace('/[\pZ\pC]+/u', ' ', (string) ($rowValues[13] ?? ''))),
+                ];
+            }
         } catch (\Exception $e) {
             // If preview fails, still show confirm page without table
             $previewRows = [];
@@ -945,7 +1029,7 @@ class DataPlpsController extends Controller
         $storedPath = session('last_import_path');
         $originalName = session('last_import_filename', 'file.xlsx');
 
-        if (!$storedPath || !\Illuminate\Support\Facades\Storage::exists($storedPath)) {
+        if (!$storedPath || !\App\Imports\SpreadsheetRowStore::isSafeTempPath($storedPath) || !\Illuminate\Support\Facades\Storage::exists($storedPath)) {
             return redirect('/input-data')->with('error', 'File import tidak ditemukan. Silakan upload ulang.');
         }
 
@@ -962,7 +1046,7 @@ class DataPlpsController extends Controller
             ]);
 
             // Clean up
-            \Illuminate\Support\Facades\Storage::delete($storedPath);
+            \App\Imports\SpreadsheetRowStore::cleanup($storedPath);
             session()->forget(['last_import_path', 'last_import_filename', 'import_row_count']);
 
             return redirect('/input-data')

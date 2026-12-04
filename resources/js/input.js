@@ -2,6 +2,24 @@ const uploadZone = document.getElementById('uploadZone');
 const fileInput = document.getElementById('fileInput');
 const uploadProgress = document.getElementById('uploadProgress');
 const uploadForm = document.getElementById('uploadForm');
+const resumeChunkBtn = document.getElementById('resumeChunkBtn');
+
+const CHUNK_SIZE = 1000;
+const MAX_CHUNK_RETRIES = 3;
+const CHUNK_DELAY_MS = 100;
+
+let pendingResumeState = null;
+
+if (resumeChunkBtn) {
+    resumeChunkBtn.addEventListener('click', () => {
+        if (!pendingResumeState) return;
+        const { tempPath, offset, limit, totalRows, allErrors } = pendingResumeState;
+        pendingResumeState = null;
+        document.getElementById('genericErrorModal').style.display = 'none';
+        document.getElementById('progressModal').style.display = 'flex';
+        validateChunk(tempPath, offset, limit, totalRows, allErrors, 0);
+    });
+}
 
 if (uploadZone && fileInput) {
     // Drag & Drop
@@ -36,6 +54,7 @@ function showFile(file) {
 
 function clearFile() {
     fileInput.value = '';
+    pendingResumeState = null;
     uploadProgress.classList.remove('show');
     uploadZone.style.display = '';
 }
@@ -46,13 +65,47 @@ function formatSize(bytes) {
     return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
+function isRetryableError(err) {
+    if (!err) return true;
+    if (err.isNetworkError) return true;
+    if (typeof err.status === 'number') {
+        return err.status >= 500 || err.status === 408 || err.status === 429;
+    }
+    return false;
+}
+
+function parseErrorResponse(response, fallbackContext) {
+    const status = response.status;
+    const contentType = response.headers.get('content-type') || '';
+
+    if (contentType.includes('application/json')) {
+        return response.json()
+            .then(body => {
+                const msg = body && typeof body.message === 'string' && body.message.trim() !== ''
+                    ? body.message.trim()
+                    : `Kesalahan Server (HTTP ${status}) ${fallbackContext}.`;
+                throw { status, message: msg };
+            })
+            .catch(err => {
+                if (err && typeof err.status === 'number') throw err;
+                throw { status, message: `Kesalahan Server (HTTP ${status}) ${fallbackContext}.` };
+            });
+    }
+
+    return response.text().then(() => {
+        throw { status, message: `Kesalahan Server (HTTP ${status}) ${fallbackContext}. Silakan periksa log server untuk detail.` };
+    });
+}
+
 // Intercept form submit for AJAX chunk validation
 if (uploadForm) {
     uploadForm.addEventListener('submit', function(e) {
         e.preventDefault();
-        
+
         const file = fileInput.files[0];
         if (!file) return;
+
+        pendingResumeState = null;
 
         // Show Progress Modal
         const progressModal = document.getElementById('progressModal');
@@ -62,16 +115,16 @@ if (uploadForm) {
         const progressPercent = document.getElementById('progressPercent');
 
         progressModal.style.display = 'flex';
-        progressTitle.textContent = "Memvalidasi Data...";
-        progressStatus.textContent = "Mengunggah berkas ke server...";
-        progressBar.style.width = "0%";
-        progressPercent.textContent = "0%";
+        progressTitle.textContent = 'Memvalidasi Data...';
+        progressStatus.textContent = 'Mengunggah & mengekstrak berkas di server...';
+        progressBar.style.width = '0%';
+        progressPercent.textContent = '0%';
 
         // Check file size limit (10MB matching backend validation)
-        const maxSize = 10 * 1024 * 1024; // 10MB
+        const maxSize = 10 * 1024 * 1024;
         if (file.size > maxSize) {
             progressModal.style.display = 'none';
-            showGenericError(`Ukuran file terlalu besar (${formatSize(file.size)}). Maksimal ukuran file adalah 10 MB.`);
+            showGenericError(`Ukuran file terlalu besar (${formatSize(file.size)}). Maksimal ukuran file adalah 10 MB.`, false);
             return;
         }
 
@@ -89,17 +142,10 @@ if (uploadForm) {
         })
         .then(response => {
             if (!response.ok) {
-                const contentType = response.headers.get("content-type");
                 if (response.status === 413) {
-                    throw { message: 'Ukuran file terlalu besar (Content Too Large). Konfigurasi server PHP (post_max_size / upload_max_filesize) Anda menolak file ini.' };
+                    throw { status: 413, message: 'Ukuran file terlalu besar (Content Too Large). Konfigurasi server PHP (post_max_size / upload_max_filesize) Anda menolak file ini.' };
                 }
-                if (contentType && contentType.indexOf("application/json") !== -1) {
-                    return response.json().then(err => { throw err; });
-                } else {
-                    return response.text().then(text => {
-                        throw { message: `Kesalahan Server (${response.status}): Silakan periksa log server untuk detail.` };
-                    });
-                }
+                return parseErrorResponse(response, 'saat mengunggah berkas');
             }
             return response.json();
         })
@@ -109,44 +155,45 @@ if (uploadForm) {
                 const tempPath = data.temp_path;
 
                 if (totalRows <= 0) {
-                    throw { message: "Berkas Excel tidak memiliki baris data (kosong)." };
+                    throw { status: 422, message: 'Berkas Excel tidak memiliki baris data (kosong).' };
                 }
 
                 // Start validating in chunks
-                const chunkSize = 1000;
                 const allErrors = [];
-                validateChunk(tempPath, 2, chunkSize, totalRows, allErrors);
+                validateChunk(tempPath, 2, CHUNK_SIZE, totalRows, allErrors, 0);
             } else {
-                throw { message: data.message || "Gagal mengunggah berkas." };
+                throw { status: 422, message: data.message || 'Gagal mengunggah berkas.' };
             }
         })
         .catch(err => {
             progressModal.style.display = 'none';
-            let errMsg = err.message || "Terjadi kesalahan koneksi saat mengunggah berkas.";
+            let errMsg = (err && err.message) ? err.message : 'Terjadi kesalahan koneksi saat mengunggah berkas.';
             if (errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError')) {
-                errMsg = "Koneksi terputus. Hal ini biasanya terjadi jika file Excel terlalu besar melebihi batas konfigurasi PHP (post_max_size / upload_max_filesize) pada server Anda.";
+                errMsg = 'Koneksi terputus. Hal ini biasanya terjadi jika file Excel terlalu besar melebihi batas konfigurasi PHP (post_max_size / upload_max_filesize) atau jaringan server terganggu.';
             }
-            showGenericError(errMsg);
+            showGenericError(errMsg, false);
         });
     });
 }
 
-function validateChunk(tempPath, offset, limit, totalRows, allErrors) {
+function validateChunk(tempPath, offset, limit, totalRows, allErrors, retryCount) {
     const progressStatus = document.getElementById('progressStatus');
     const progressBar = document.getElementById('progressBar');
     const progressPercent = document.getElementById('progressPercent');
 
-    // Update status text
     const endRow = Math.min(offset + limit - 1, totalRows + 1);
-    progressStatus.textContent = `Memvalidasi baris ${offset - 1} s/d ${endRow - 1} dari ${totalRows}...`;
+    const displayStart = offset - 1;
+    const displayEnd = endRow - 1;
 
-    // Calculate percentage
+    progressStatus.textContent = retryCount > 0
+        ? `Mencoba ulang validasi baris ${displayStart} s/d ${displayEnd} dari ${totalRows} (percobaan ${retryCount}/${MAX_CHUNK_RETRIES})...`
+        : `Memvalidasi baris ${displayStart} s/d ${displayEnd} dari ${totalRows}...`;
+
     const processed = offset - 2;
     const percent = Math.floor((processed / totalRows) * 100);
     progressBar.style.width = `${percent}%`;
     progressPercent.textContent = `${percent}%`;
 
-    // Process chunk request
     fetch(window.InputConfig.processChunkRoute, {
         method: 'POST',
         headers: {
@@ -161,55 +208,77 @@ function validateChunk(tempPath, offset, limit, totalRows, allErrors) {
             limit: limit
         })
     })
+    .catch(networkErr => {
+        throw {
+            isNetworkError: true,
+            message: `Koneksi ke server terputus saat memvalidasi baris ${offset} - ${endRow} (${networkErr.message || 'NetworkError'}).`
+        };
+    })
     .then(response => {
         if (!response.ok) {
-            const contentType = response.headers.get("content-type");
-            if (contentType && contentType.indexOf("application/json") !== -1) {
-                return response.json().then(err => { throw err; });
-            } else {
-                return response.text().then(text => {
-                    throw { message: `Kesalahan Server (${response.status}): Silakan periksa log server untuk detail.` };
-                });
-            }
+            return parseErrorResponse(response, `saat memvalidasi baris ${offset} - ${endRow}`);
         }
         return response.json();
     })
     .then(data => {
         if (data.success) {
-            // Collect any validation errors
             if (data.errors && data.errors.length > 0) {
                 allErrors.push(...data.errors);
             }
 
             const nextOffset = offset + limit;
             if (nextOffset <= totalRows + 1) {
-                // Process next chunk
-                validateChunk(tempPath, nextOffset, limit, totalRows, allErrors);
+                setTimeout(() => {
+                    validateChunk(tempPath, nextOffset, limit, totalRows, allErrors, 0);
+                }, CHUNK_DELAY_MS);
             } else {
-                // Done! Update progress to 100%
-                progressBar.style.width = "100%";
-                progressPercent.textContent = "100%";
-                
+                progressBar.style.width = '100%';
+                progressPercent.textContent = '100%';
+
                 setTimeout(() => {
                     document.getElementById('progressModal').style.display = 'none';
 
                     if (allErrors.length > 0) {
-                        // Render and show errors modal
                         renderValidationErrors(allErrors);
                     } else {
-                        // All chunks validated successfully! Redirect to confirm page
                         window.location.href = window.InputConfig.confirmShowRoute;
                     }
                 }, 400);
             }
         } else {
-            throw { message: data.message || "Gagal memproses validasi data." };
+            throw { status: 422, message: data.message || 'Gagal memproses validasi data.' };
         }
     })
     .catch(err => {
+        if (isRetryableError(err) && retryCount < MAX_CHUNK_RETRIES) {
+            const nextAttempt = retryCount + 1;
+            const delayMs = 2000 * Math.pow(2, retryCount); // 2s, 4s, 8s
+            const delaySec = Math.round(delayMs / 1000);
+            progressStatus.textContent = `Gangguan koneksi/server pada baris ${displayStart}–${displayEnd}. Mencoba ulang (${nextAttempt}/${MAX_CHUNK_RETRIES}) dalam ${delaySec} detik...`;
+
+            setTimeout(() => {
+                validateChunk(tempPath, offset, limit, totalRows, allErrors, nextAttempt);
+            }, delayMs);
+            return;
+        }
+
         document.getElementById('progressModal').style.display = 'none';
-        showGenericError(err.message || `Terjadi kesalahan saat memvalidasi baris ${offset} - ${endRow}.`);
+        const canResume = isRetryableError(err);
+        if (canResume) {
+            pendingResumeState = { tempPath, offset, limit, totalRows, allErrors };
+        }
+        const msg = (err && err.message) ? err.message : `Terjadi kesalahan saat memvalidasi baris ${offset} - ${endRow}.`;
+        showGenericError(msg, canResume);
     });
+}
+
+function escapeHtml(text) {
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 function renderValidationErrors(errors) {
@@ -223,7 +292,7 @@ function renderValidationErrors(errors) {
         const splitIndex = error.indexOf(': ');
         let lineNum = '';
         let message = error;
-        
+
         if (splitIndex !== -1 && error.startsWith('Baris')) {
             lineNum = error.substring(0, splitIndex).replace('Baris ', '');
             message = error.substring(splitIndex + 2);
@@ -235,10 +304,10 @@ function renderValidationErrors(errors) {
         if (isSimilarity) tr.style.background = '#fffbeb';
 
         tr.innerHTML = `
-            <td><span class="error-badge" ${isSimilarity ? 'style="background:#fef3c7;color:#b45309"' : ''}>Baris ${lineNum}</span></td>
+            <td><span class="error-badge" ${isSimilarity ? 'style="background:#fef3c7;color:#b45309"' : ''}>Baris ${escapeHtml(lineNum)}</span></td>
             <td style="color:#374151;line-height:1.5">
                 ${isSimilarity ? '<i class="fas fa-exclamation-triangle" style="color:#d97706;margin-right:4px"></i>' : ''}
-                ${message}
+                ${escapeHtml(message)}
             </td>
         `;
         errorTableBody.appendChild(tr);
@@ -247,8 +316,11 @@ function renderValidationErrors(errors) {
     document.getElementById('errorModal').style.display = 'flex';
 }
 
-function showGenericError(message) {
+function showGenericError(message, showResume = false) {
     document.getElementById('genericErrorContent').textContent = message;
+    if (resumeChunkBtn) {
+        resumeChunkBtn.style.display = showResume ? 'inline-flex' : 'none';
+    }
     document.getElementById('genericErrorModal').style.display = 'flex';
 }
 

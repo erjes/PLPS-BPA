@@ -123,7 +123,7 @@
                             </td>
                             <td title="{{ $row['mitra'] }}">{{ $row['mitra'] ?: '-' }}</td>
                             <td>{{ $row['dosen_pembimbing'] ?: '-' }}</td>
-                            <td class="sks-cell">{{ $row['sks'] ?: '-' }}</td>
+                            <td class="sks-cell">{{ $row['sks'] !== '' ? $row['sks'] : '-' }}</td>
                         </tr>
                         @endforeach
                     </tbody>
@@ -182,6 +182,7 @@
             </div>
         </div>
         <div class="modal-footer">
+            <button class="btn btn-primary" type="button" id="resumeChunkBtn" style="display:none"><i class="fas fa-redo"></i> Lanjutkan dari Baris Terakhir</button>
             <button class="btn btn-red" type="button">Tutup</button>
         </div>
     </div>

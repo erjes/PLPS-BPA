@@ -1,27 +1,37 @@
 <?php
+
 namespace App\Imports;
+
 use App\Models\DataPlps;
-use App\Models\Mahasiswa;
-use App\Models\Prodi;
 use App\Models\Fakultas;
 use App\Models\Kegiatan;
+use App\Models\Mahasiswa;
 use App\Models\Mitra;
+use App\Models\Prodi;
 use App\Models\Program;
 use App\Models\SubProgram;
+use Exception;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Maatwebsite\Excel\Concerns\ToCollection;
 use Maatwebsite\Excel\Concerns\WithChunkReading;
 use Maatwebsite\Excel\Concerns\WithStartRow;
-use Illuminate\Support\Facades\DB;
-use Exception;
+
 class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
 {
     public $errors = [];
+
     public $validateOnly = false;
+
     public $validRowCount = 0;
+
     public $processedKeys = [];
+
     public $isChunk = false;
+
     public $currentRow = 2; // Default starting row when using WithStartRow
+
+    private const BATCH_SIZE = 500;
 
     public function __construct(bool $validateOnly = false, bool $isChunk = false, array $processedKeys = [])
     {
@@ -29,6 +39,7 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
         $this->isChunk = $isChunk;
         $this->processedKeys = $processedKeys;
     }
+
     /**
      * Mapping kolom Excel (0-indexed):
      * 0: Program           (e.g. "Asistensi Mengajar")
@@ -48,252 +59,467 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
      */
     public function collection(Collection $rows)
     {
-        DB::transaction(function () use ($rows) {
-            // === PRE-FETCH CACHES FOR PERFORMANCE ===
-            $programInputs = [];
-            $subProgramInputs = [];
-            $fakultasInputs = [];
-            $prodiInputs = [];
-            $nims = [];
-            $kegiatanInputs = [];
-            $mitraInputs = [];
-            foreach ($rows as $index => $row) {
-                if ($this->isChunk) {
-                    if ($index == 1) continue;
-                }
-                $programInputs[] = $this->normalize($row[0] ?? '');
-                $subProgramInputs[] = $this->normalize($row[1] ?? '');
-                $fakInput = $this->normalizeUpper($row[2] ?? '');
-                if ($fakInput === 'FKB') {
-                    $fakInput = 'FKS';
-                }
-                $fakultasInputs[] = $fakInput;
-                $prodiInputs[] = $this->normalize($row[3] ?? '');
-                $nims[] = preg_replace('/[^0-9]/', '', $row[4] ?? '');
-                $kegiatanInputs[] = $this->normalize($row[9] ?? '');
-                $mitraInputs[] = $this->normalize($row[11] ?? '');
+        $programInputs = [];
+        $nims = [];
+
+        foreach ($rows as $index => $row) {
+            if ($this->isChunk && $index == 1) {
+                continue;
             }
-            $programInputs = array_values(array_unique($programInputs));
-            $subProgramInputs = array_values(array_unique($subProgramInputs));
-            $fakultasInputs = array_values(array_unique($fakultasInputs));
-            $prodiInputs = array_values(array_unique($prodiInputs));
-            $nims = array_values(array_unique($nims));
-            $kegiatanInputs = array_values(array_unique($kegiatanInputs));
-            $mitraInputs = array_values(array_unique($mitraInputs));
-            // Load reference models in bulk (reduces DB queries by 99%)
-            $fakultasCache = Fakultas::whereIn(DB::raw('LOWER(nama_fakultas)'), array_map('mb_strtolower', $fakultasInputs))
+
+            $program = $this->normalize($row[0] ?? '');
+            if ($program !== '') {
+                $programInputs[mb_strtolower($program)] = true;
+            }
+
+            $nim = preg_replace('/[^0-9]/', '', (string) ($row[4] ?? ''));
+            if ($nim !== '') {
+                $nims[$nim] = true;
+            }
+        }
+
+        $nims = array_keys($nims);
+        $lowerProgramInputs = array_keys($programInputs);
+
+        // Read-only caches needed for both validation and import
+        $allFakultas = Fakultas::all();
+        $fakultasCache = $allFakultas->keyBy(fn ($item) => mb_strtolower($item->nama_fakultas));
+        $validFakultasLabel = $allFakultas->pluck('nama_fakultas')->implode(', ');
+
+        $programCache = empty($lowerProgramInputs)
+            ? collect()
+            : Program::whereIn(DB::raw('LOWER(nama_program)'), $lowerProgramInputs)
                 ->get()
-                ->keyBy(fn($item) => mb_strtolower($item->nama_fakultas));
-            $prodiCache = Prodi::whereIn(DB::raw('LOWER(nama_prodi)'), array_map('mb_strtolower', $prodiInputs))
-                ->get()
-                ->groupBy(fn($item) => mb_strtolower($item->nama_prodi));
-            $programCache = Program::whereIn(DB::raw('LOWER(nama_program)'), array_map('mb_strtolower', $programInputs))
-                ->get()
-                ->keyBy(fn($item) => mb_strtolower($item->nama_program));
-            $subProgramCache = SubProgram::whereIn(DB::raw('LOWER(nama_sub_program)'), array_map('mb_strtolower', $subProgramInputs))
-                ->get()
-                ->groupBy(fn($item) => mb_strtolower($item->nama_sub_program));
-            $mahasiswaCache = Mahasiswa::whereIn('nim', $nims)
-                ->get()
-                ->keyBy('nim');
-            // Load all Kegiatan and Mitra into memory to avoid repeated queries during fuzzy checks
-            $allKegiatan = Kegiatan::all()->keyBy(fn($item) => mb_strtolower($item->nama_kegiatan));
-            $allMitra = Mitra::all()->keyBy(fn($item) => mb_strtolower($item->nama_mitra));
-            // Load existing DataPlps records matching NIMs in this chunk to prevent duplicate queries
-            $existingPlps = [];
-            if (!empty($nims)) {
-                $existingPlps = DataPlps::whereIn('nim', $nims)
+                ->keyBy(fn ($item) => mb_strtolower($item->nama_program));
+
+        $existingPlps = [];
+        if (! empty($nims)) {
+            $programIdToLower = $programCache->mapWithKeys(fn ($item, $lower) => [$item->id => $lower]);
+
+            foreach (array_chunk($nims, self::BATCH_SIZE) as $nimChunk) {
+                $records = DataPlps::whereIn('nim', $nimChunk)
                     ->select('nim', 'program_id', 'semester', 'tahun_ajaran')
-                    ->get()
-                    ->map(fn($item) => "{$item->nim}_{$item->program_id}_{$item->semester}_{$item->tahun_ajaran}")
-                    ->flip()
-                    ->toArray();
-            }
-            foreach ($rows as $index => $row) {
-                if ($this->isChunk) {
-                    $line = $index; // For custom chunk collection, keys are exact Excel row numbers
-                    if ($line == 1) continue; // Skip header row
-                } else {
-                    $line = $this->currentRow++;
-                }
-                try {
-                    // === NORMALISASI INPUT ===
-                    $programInput      = $this->normalize($row[0] ?? '');
-                    $subProgramInput   = $this->normalize($row[1] ?? '');
-                    $fakultasInput     = $this->normalizeUpper($row[2] ?? '');
-                    if ($fakultasInput === 'FKB') {
-                        $fakultasInput = 'FKS';
+                    ->get();
+
+                foreach ($records as $item) {
+                    $lowerProg = $programIdToLower->get($item->program_id);
+                    if ($lowerProg !== null) {
+                        $existingPlps["{$item->nim}_{$lowerProg}_{$item->semester}_{$item->tahun_ajaran}"] = true;
                     }
-                    $prodiInput        = $this->normalize($row[3] ?? '');
-                    $nimInput          = preg_replace('/[^0-9]/', '', $row[4] ?? '');
-                    $namaInput         = $this->normalize($row[5] ?? '');
-                    $tahunAjaranInput  = trim($row[6] ?? '');
-                    $semesterInput     = $this->normalizeUpper($row[7] ?? '');
-                    $semesterTaInput   = trim($row[8] ?? '');
-                    $kegiatanInput     = $this->normalize($row[9] ?? '');
-                    $penyelenggaraInput = $this->normalize($row[10] ?? '');
-                    $mitraInput        = $this->normalize($row[11] ?? '');
-                    $dosenInput        = $this->normalize($row[12] ?? '');
-                    $sksInput          = trim($row[13] ?? '');
-                    // === DETEKSI BARIS KOSONG ===
-                    // Jika semua kolom penting bernilai kosong, abaikan baris ini (biasanya baris kosong sisa hapusan di Excel)
-                    if (
-                        empty($programInput) && 
-                        empty($subProgramInput) && 
-                        empty($fakultasInput) && 
-                        empty($prodiInput) && 
-                        empty($nimInput) && 
-                        empty($namaInput) &&
-                        empty($tahunAjaranInput) &&
-                        empty($semesterInput) &&
-                        empty($kegiatanInput) &&
-                        empty($mitraInput)
-                    ) {
-                        break;
-                    }
-                    // === VALIDASI WAJIB ===
-                    if (empty($nimInput)) {
-                        throw new Exception("Kolom E (NIM) tidak boleh kosong.");
-                    }
-                    if (!is_numeric($nimInput)) {
-                        throw new Exception("Kolom E (NIM) harus berupa angka. Ditemukan: \"{$nimInput}\"");
-                    }
-                    if (empty($namaInput)) {
-                        throw new Exception("Kolom F (Nama Mahasiswa) tidak boleh kosong.");
-                    }
-                    if (empty($sksInput) || !is_numeric($sksInput)) {
-                        throw new Exception("Kolom N (Jumlah SKS) harus berupa angka. Ditemukan: \"{$sksInput}\"");
-                    }
-                    // === VALIDASI ENUM: Semester ===
-                    $validSemesters = ['GANJIL', 'GENAP'];
-                    if (!in_array($semesterInput, $validSemesters)) {
-                        throw new Exception("Kolom H (Semester) harus berisi GANJIL atau GENAP. Ditemukan: \"{$semesterInput}\"");
-                    }
-                    // === VALIDASI ENUM: Penyelenggara ===
-                    $penyelenggaraNormalized = $this->validatePenyelenggara($penyelenggaraInput);
-                    // === VALIDASI FAKULTAS (harus match dengan data seeder) ===
-                    $lowerFakultas = mb_strtolower($fakultasInput);
-                    $fakultas = $fakultasCache->get($lowerFakultas);
-                    if (!$fakultas) {
-                        $validFakultas = Fakultas::pluck('nama_fakultas')->implode(', ');
-                        throw new Exception("Kolom C (Fakultas) \"{$fakultasInput}\" tidak valid. Pilihan yang tersedia: {$validFakultas}");
-                    }
-                    // === PRODI (case-insensitive lookup, scoped ke fakultas) ===
-                    $lowerProdi = mb_strtolower($prodiInput);
-                    if (empty($prodiInput)) {
-                        throw new Exception("Kolom D (Program Studi) tidak boleh kosong.");
-                    }
-                    $prodisWithSameName = $prodiCache->get($lowerProdi);
-                    $prodi = $prodisWithSameName ? $prodisWithSameName->firstWhere('fakultas_id', $fakultas->id) : null;
-                    if (!$prodi) {
-                        $prodi = Prodi::create([
-                            'nama_prodi' => $prodiInput,
-                            'fakultas_id' => $fakultas->id,
-                        ]);
-                        if (!$prodisWithSameName) {
-                            $prodisWithSameName = collect();
-                            $prodiCache->put($lowerProdi, $prodisWithSameName);
-                        }
-                        $prodisWithSameName->push($prodi);
-                    }
-                    // === PROGRAM (case-insensitive cache check / creation) ===
-                    $lowerProgram = mb_strtolower($programInput);
-                    if (empty($programInput)) {
-                        throw new Exception("Kolom A (Program) tidak boleh kosong.");
-                    }
-                    $program = $programCache->get($lowerProgram);
-                    if (!$program) {
-                        $program = Program::create(['nama_program' => $programInput]);
-                        $programCache->put($lowerProgram, $program);
-                    }
-                    // === SUB PROGRAM (case-insensitive lookup, scoped ke program) ===
-                    $lowerSubProgram = mb_strtolower($subProgramInput);
-                    $subProgramsWithSameName = $subProgramCache->get($lowerSubProgram);
-                    $subProgram = $subProgramsWithSameName ? $subProgramsWithSameName->firstWhere('program_id', $program->id) : null;
-                    if (!$subProgram) {
-                        $subProgram = SubProgram::create([
-                            'nama_sub_program' => $subProgramInput,
-                            'program_id' => $program->id,
-                        ]);
-                        if (!$subProgramsWithSameName) {
-                            $subProgramsWithSameName = collect();
-                            $subProgramCache->put($lowerSubProgram, $subProgramsWithSameName);
-                        }
-                        $subProgramsWithSameName->push($subProgram);
-                    }
-                    // === MAHASISWA (updateOrCreate by NIM) ===
-                    $mahasiswa = $mahasiswaCache->get($nimInput);
-                    if ($mahasiswa) {
-                        if ($mahasiswa->nama !== $namaInput || $mahasiswa->prodi_id !== $prodi->id) {
-                            $mahasiswa->update([
-                                'nama' => $namaInput,
-                                'prodi_id' => $prodi->id,
-                            ]);
-                        }
-                    } else {
-                        $mahasiswa = Mahasiswa::create([
-                            'nim' => $nimInput,
-                            'nama' => $namaInput,
-                            'prodi_id' => $prodi->id,
-                        ]);
-                        $mahasiswaCache->put($nimInput, $mahasiswa);
-                    }
-                    // === KEGIATAN (case-insensitive lookup / creation) ===
-                    $kegiatan = null;
-                    if (!empty($kegiatanInput)) {
-                        $lowerKegiatan = mb_strtolower($kegiatanInput);
-                        $kegiatan = $allKegiatan->get($lowerKegiatan);
-                        if (!$kegiatan) {
-                            $kegiatan = Kegiatan::create(['nama_kegiatan' => $kegiatanInput]);
-                            $allKegiatan->put($lowerKegiatan, $kegiatan);
-                        }
-                    }
-                    // === MITRA (case-insensitive lookup / creation) ===
-                    $lowerMitra = mb_strtolower($mitraInput);
-                    if (empty($mitraInput)) {
-                        throw new Exception("Kolom L (Mitra) tidak boleh kosong.");
-                    }
-                    $mitra = $allMitra->get($lowerMitra);
-                    if (!$mitra) {
-                        $mitra = Mitra::create(['nama_mitra' => $mitraInput]);
-                        $allMitra->put($lowerMitra, $mitra);
-                    }
-                    // === CEK DUPLIKAT ===
-                    $duplicateKey = "{$nimInput}_{$program->id}_{$semesterInput}_{$tahunAjaranInput}";
-                    if (isset($this->processedKeys[$duplicateKey])) {
-                        throw new Exception("Data duplikat di dalam file Excel pada baris ke-{$this->processedKeys[$duplicateKey]} (NIM: {$nimInput}, Program: {$programInput}, Semester: {$semesterInput}, TA: {$tahunAjaranInput})");
-                    }
-                    $this->processedKeys[$duplicateKey] = $line;
-                    if (isset($existingPlps[$duplicateKey])) {
-                        throw new Exception("Data ini sudah ada di database (NIM: {$nimInput}, Program: {$programInput}, Semester: {$semesterInput}, TA: {$tahunAjaranInput})");
-                    }
-                    if (!$this->validateOnly) {
-                        // === SIMPAN DATA PLPS ===
-                        DataPlps::create([
-                            'program_id' => $program->id,
-                            'sub_program_id' => $subProgram->id,
-                            'nim' => $nimInput,
-                            'kegiatan_id' => $kegiatan ? $kegiatan->id : null,
-                            'mitra_id' => $mitra->id,
-                            'sks' => (int) $sksInput,
-                            'semester' => $semesterInput,
-                            'tahun_ajaran' => $tahunAjaranInput,
-                            'semester_ta' => $semesterTaInput,
-                            'penyelenggara' => $penyelenggaraNormalized,
-                            'dosen_pembimbing' => !empty($dosenInput) ? $dosenInput : null,
-                        ]);
-                        $existingPlps[$duplicateKey] = true;
-                    }
-                    $this->validRowCount++;
-                } catch (Exception $e) {
-                    $this->errors[] = "Baris {$line}: " . $e->getMessage();
                 }
             }
-            if (count($this->errors) > 0) {
-                throw new Exception(implode("\n", $this->errors));
+        }
+
+        $parsedRows = [];
+        $validSemesters = ['GANJIL', 'GENAP'];
+
+        foreach ($rows as $index => $row) {
+            if ($this->isChunk) {
+                $line = $index; // Exact Excel row number
+                if ($line == 1) {
+                    continue;
+                }
+            } else {
+                $line = $this->currentRow++;
             }
-        }); // end DB::transaction
+
+            try {
+                // === NORMALISASI INPUT ===
+                $programInput = $this->normalize($row[0] ?? '');
+                $subProgramInput = $this->normalize($row[1] ?? '');
+                $fakultasInput = $this->normalizeUpper($row[2] ?? '');
+                if ($fakultasInput === 'FKB') {
+                    $fakultasInput = 'FKS';
+                }
+                $prodiInput = $this->normalize($row[3] ?? '');
+                $nimInput = preg_replace('/[^0-9]/', '', (string) ($row[4] ?? ''));
+                $namaInput = $this->normalize($row[5] ?? '');
+                $tahunAjaranInput = trim((string) ($row[6] ?? ''));
+                $semesterInput = $this->normalizeUpper($row[7] ?? '');
+                $semesterTaInput = trim((string) ($row[8] ?? ''));
+                $kegiatanInput = $this->normalize($row[9] ?? '');
+                $penyelenggaraInput = $this->normalize($row[10] ?? '');
+                $mitraInput = $this->normalize($row[11] ?? '');
+                $dosenInput = $this->normalize($row[12] ?? '');
+                $sksInput = trim((string) ($row[13] ?? ''));
+
+                // === DETEKSI BARIS KOSONG ===
+                if (
+                    $programInput === '' &&
+                    $subProgramInput === '' &&
+                    $fakultasInput === '' &&
+                    $prodiInput === '' &&
+                    $nimInput === '' &&
+                    $namaInput === '' &&
+                    $tahunAjaranInput === '' &&
+                    $semesterInput === '' &&
+                    $kegiatanInput === '' &&
+                    $mitraInput === ''
+                ) {
+                    continue;
+                }
+
+                // === VALIDASI WAJIB ===
+                if ($nimInput === '') {
+                    throw new Exception('Kolom E (NIM) tidak boleh kosong.');
+                }
+                if (! is_numeric($nimInput)) {
+                    throw new Exception("Kolom E (NIM) harus berupa angka. Ditemukan: \"{$nimInput}\"");
+                }
+                if ($namaInput === '') {
+                    throw new Exception('Kolom F (Nama Mahasiswa) tidak boleh kosong.');
+                }
+                if ($sksInput === '' || ! is_numeric($sksInput) || (int) $sksInput < 0) {
+                    throw new Exception("Kolom N (Jumlah SKS) harus berupa angka >= 0. Ditemukan: \"{$sksInput}\"");
+                }
+
+                // === VALIDASI ENUM: Semester ===
+                if (! in_array($semesterInput, $validSemesters, true)) {
+                    throw new Exception("Kolom H (Semester) harus berisi GANJIL atau GENAP. Ditemukan: \"{$semesterInput}\"");
+                }
+
+                // === VALIDASI ENUM: Penyelenggara ===
+                $penyelenggaraNormalized = $this->validatePenyelenggara($penyelenggaraInput);
+
+                // === VALIDASI FAKULTAS ===
+                $lowerFakultas = mb_strtolower($fakultasInput);
+                $fakultas = $fakultasCache->get($lowerFakultas);
+                if (! $fakultas) {
+                    throw new Exception("Kolom C (Fakultas) \"{$fakultasInput}\" tidak valid. Pilihan yang tersedia: {$validFakultasLabel}");
+                }
+
+                if ($prodiInput === '') {
+                    throw new Exception('Kolom D (Program Studi) tidak boleh kosong.');
+                }
+                if ($programInput === '') {
+                    throw new Exception('Kolom A (Program) tidak boleh kosong.');
+                }
+                if ($mitraInput === '') {
+                    throw new Exception('Kolom L (Mitra) tidak boleh kosong.');
+                }
+
+                // === CEK DUPLIKAT ===
+                $lowerProgram = mb_strtolower($programInput);
+                $duplicateKey = "{$nimInput}_{$lowerProgram}_{$semesterInput}_{$tahunAjaranInput}";
+
+                if (isset($this->processedKeys[$duplicateKey])) {
+                    throw new Exception("Data duplikat di dalam file Excel pada baris ke-{$this->processedKeys[$duplicateKey]} (NIM: {$nimInput}, Program: {$programInput}, Semester: {$semesterInput}, TA: {$tahunAjaranInput})");
+                }
+                $this->processedKeys[$duplicateKey] = $line;
+
+                if (isset($existingPlps[$duplicateKey])) {
+                    throw new Exception("Data ini sudah ada di database (NIM: {$nimInput}, Program: {$programInput}, Semester: {$semesterInput}, TA: {$tahunAjaranInput})");
+                }
+
+                $this->validRowCount++;
+
+                if (! $this->validateOnly) {
+                    $parsedRows[] = [
+                        'line' => $line,
+                        'program' => $programInput,
+                        'lower_program' => $lowerProgram,
+                        'sub_program' => $subProgramInput,
+                        'lower_sub_program' => mb_strtolower($subProgramInput),
+                        'fakultas_id' => $fakultas->id,
+                        'prodi' => $prodiInput,
+                        'lower_prodi' => mb_strtolower($prodiInput),
+                        'nim' => $nimInput,
+                        'nama' => $namaInput,
+                        'tahun_ajaran' => $tahunAjaranInput,
+                        'semester' => $semesterInput,
+                        'semester_ta' => $semesterTaInput,
+                        'kegiatan' => $kegiatanInput,
+                        'lower_kegiatan' => $kegiatanInput !== '' ? mb_strtolower($kegiatanInput) : null,
+                        'penyelenggara' => $penyelenggaraNormalized,
+                        'mitra' => $mitraInput,
+                        'lower_mitra' => mb_strtolower($mitraInput),
+                        'dosen_pembimbing' => $dosenInput !== '' ? $dosenInput : null,
+                        'sks' => (int) $sksInput,
+                    ];
+                }
+            } catch (Exception $e) {
+                $this->errors[] = "Baris {$line}: ".$e->getMessage();
+            }
+        }
+
+        if (count($this->errors) > 0) {
+            throw new Exception(implode("\n", $this->errors));
+        }
+
+        // Validation mode is strictly read-only: zero DB writes.
+        if ($this->validateOnly || empty($parsedRows)) {
+            return;
+        }
+
+        // === BULK PERSISTENCE INSIDE SINGLE TRANSACTION ===
+        DB::transaction(function () use ($parsedRows, $programCache) {
+            $now = now()->toDateTimeString();
+
+            // 1. Programs
+            $programMap = $this->syncSimpleLookup(
+                Program::class,
+                'nama_program',
+                $parsedRows,
+                'program',
+                'lower_program',
+                $now,
+                $programCache
+            );
+
+            // 2. SubPrograms (scoped to program_id)
+            $subProgramMap = $this->syncScopedLookup(
+                SubProgram::class,
+                'nama_sub_program',
+                'program_id',
+                $parsedRows,
+                'sub_program',
+                'lower_sub_program',
+                fn (array $r) => $programMap[$r['lower_program']],
+                $now
+            );
+
+            // 3. Prodis (scoped to fakultas_id)
+            $prodiMap = $this->syncScopedLookup(
+                Prodi::class,
+                'nama_prodi',
+                'fakultas_id',
+                $parsedRows,
+                'prodi',
+                'lower_prodi',
+                fn (array $r) => $r['fakultas_id'],
+                $now
+            );
+
+            // 4. Kegiatans (nullable)
+            $kegiatanMap = $this->syncSimpleLookup(
+                Kegiatan::class,
+                'nama_kegiatan',
+                $parsedRows,
+                'kegiatan',
+                'lower_kegiatan',
+                $now
+            );
+
+            // 5. Mitras
+            $mitraMap = $this->syncSimpleLookup(
+                Mitra::class,
+                'nama_mitra',
+                $parsedRows,
+                'mitra',
+                'lower_mitra',
+                $now
+            );
+
+            // 6. Mahasiswas (bulk upsert by NIM, latest row in chunk wins)
+            $mahasiswaByNim = [];
+            foreach ($parsedRows as $r) {
+                $prodiId = $prodiMap[$r['fakultas_id'].'|'.$r['lower_prodi']];
+                $mahasiswaByNim[$r['nim']] = [
+                    'nim' => $r['nim'],
+                    'nama' => $r['nama'],
+                    'prodi_id' => $prodiId,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+
+            foreach (array_chunk(array_values($mahasiswaByNim), self::BATCH_SIZE) as $batch) {
+                Mahasiswa::upsert($batch, ['nim'], ['nama', 'prodi_id', 'updated_at']);
+            }
+
+            // 7. DataPlps (bulk insert)
+            $dataPlpsBatch = [];
+            foreach ($parsedRows as $r) {
+                $programId = $programMap[$r['lower_program']];
+                $subProgramId = $subProgramMap[$programId.'|'.$r['lower_sub_program']];
+                $kegiatanId = $r['lower_kegiatan'] !== null ? ($kegiatanMap[$r['lower_kegiatan']] ?? null) : null;
+                $mitraId = $mitraMap[$r['lower_mitra']];
+
+                $dataPlpsBatch[] = [
+                    'program_id' => $programId,
+                    'sub_program_id' => $subProgramId,
+                    'nim' => $r['nim'],
+                    'kegiatan_id' => $kegiatanId,
+                    'mitra_id' => $mitraId,
+                    'sks' => $r['sks'],
+                    'semester' => $r['semester'],
+                    'tahun_ajaran' => $r['tahun_ajaran'],
+                    'semester_ta' => $r['semester_ta'],
+                    'penyelenggara' => $r['penyelenggara'],
+                    'dosen_pembimbing' => $r['dosen_pembimbing'],
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+
+            foreach (array_chunk($dataPlpsBatch, self::BATCH_SIZE) as $batch) {
+                DataPlps::insert($batch);
+            }
+        });
     }
+
+    /**
+     * Bulk sync a single-column unique lookup table (Program, Kegiatan, Mitra).
+     * Returns map: [lower_name => id].
+     */
+    private function syncSimpleLookup(
+        string $modelClass,
+        string $column,
+        array $parsedRows,
+        string $valueKey,
+        string $lowerKey,
+        string $now,
+        ?Collection $preloadedCache = null
+    ): array {
+        $distinctValues = [];
+        foreach ($parsedRows as $r) {
+            $lower = $r[$lowerKey];
+            if ($lower === null) {
+                continue;
+            }
+            if (! isset($distinctValues[$lower])) {
+                $distinctValues[$lower] = $r[$valueKey];
+            }
+        }
+
+        if (empty($distinctValues)) {
+            return [];
+        }
+
+        $idMap = [];
+        if ($preloadedCache !== null) {
+            foreach ($preloadedCache as $lower => $model) {
+                $idMap[$lower] = $model->id;
+            }
+        } else {
+            foreach (array_chunk(array_keys($distinctValues), self::BATCH_SIZE) as $chunk) {
+                $found = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
+                foreach ($found as $model) {
+                    $idMap[mb_strtolower($model->{$column})] = $model->id;
+                }
+            }
+        }
+
+        $missing = [];
+        foreach ($distinctValues as $lower => $original) {
+            if (! isset($idMap[$lower])) {
+                $missing[$lower] = [
+                    $column => $original,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+        }
+
+        if (! empty($missing)) {
+            foreach (array_chunk(array_values($missing), self::BATCH_SIZE) as $batch) {
+                $modelClass::insertOrIgnore($batch);
+            }
+
+            foreach (array_chunk(array_keys($missing), self::BATCH_SIZE) as $chunk) {
+                $reloaded = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
+                foreach ($reloaded as $model) {
+                    $idMap[mb_strtolower($model->{$column})] = $model->id;
+                }
+            }
+
+            // Fallback for DB collation edge cases (e.g. accent-insensitive unique matches)
+            foreach ($missing as $lower => $payload) {
+                if (! isset($idMap[$lower])) {
+                    $fallback = $modelClass::where($column, $payload[$column])->first();
+                    if ($fallback) {
+                        $idMap[$lower] = $fallback->id;
+                    }
+                }
+            }
+        }
+
+        return $idMap;
+    }
+
+    /**
+     * Bulk sync a parent-scoped unique lookup table (SubProgram, Prodi).
+     * Returns map: ["{parentId}|{lower_name}" => id].
+     */
+    private function syncScopedLookup(
+        string $modelClass,
+        string $column,
+        string $parentColumn,
+        array $parsedRows,
+        string $valueKey,
+        string $lowerKey,
+        callable $resolveParentId,
+        string $now
+    ): array {
+        $distinctPairs = [];
+        $lowerNames = [];
+        foreach ($parsedRows as $r) {
+            $parentId = $resolveParentId($r);
+            $lower = $r[$lowerKey];
+            $compositeKey = $parentId.'|'.$lower;
+            if (! isset($distinctPairs[$compositeKey])) {
+                $distinctPairs[$compositeKey] = [
+                    'parent_id' => $parentId,
+                    'value' => $r[$valueKey],
+                    'lower' => $lower,
+                ];
+                $lowerNames[$lower] = true;
+            }
+        }
+
+        if (empty($distinctPairs)) {
+            return [];
+        }
+
+        $idMap = [];
+        foreach (array_chunk(array_keys($lowerNames), self::BATCH_SIZE) as $chunk) {
+            $found = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
+            foreach ($found as $model) {
+                $idMap[$model->{$parentColumn}.'|'.mb_strtolower($model->{$column})] = $model->id;
+            }
+        }
+
+        $missing = [];
+        $missingLowers = [];
+        foreach ($distinctPairs as $compositeKey => $pair) {
+            if (! isset($idMap[$compositeKey])) {
+                $missing[$compositeKey] = [
+                    $column => $pair['value'],
+                    $parentColumn => $pair['parent_id'],
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+                $missingLowers[$pair['lower']] = true;
+            }
+        }
+
+        if (! empty($missing)) {
+            foreach (array_chunk(array_values($missing), self::BATCH_SIZE) as $batch) {
+                $modelClass::insertOrIgnore($batch);
+            }
+
+            foreach (array_chunk(array_keys($missingLowers), self::BATCH_SIZE) as $chunk) {
+                $reloaded = $modelClass::whereIn(DB::raw("LOWER({$column})"), $chunk)->get();
+                foreach ($reloaded as $model) {
+                    $idMap[$model->{$parentColumn}.'|'.mb_strtolower($model->{$column})] = $model->id;
+                }
+            }
+
+            foreach ($missing as $compositeKey => $payload) {
+                if (! isset($idMap[$compositeKey])) {
+                    $fallback = $modelClass::where($parentColumn, $payload[$parentColumn])
+                        ->where($column, $payload[$column])
+                        ->first();
+                    if ($fallback) {
+                        $idMap[$compositeKey] = $fallback->id;
+                    }
+                }
+            }
+        }
+
+        return $idMap;
+    }
+
     // =============================================
     // CHUNKING CONFIGURATION
     // =============================================
@@ -313,20 +539,26 @@ class DataPlpsImport implements ToCollection, WithChunkReading, WithStartRow
     /**
      * Trim whitespace dan normalize string (leading/trailing spaces, double spaces).
      */
-    private function normalize(?string $value): string
+    private function normalize($value): string
     {
-        if ($value === null) return '';
+        if ($value === null) {
+            return '';
+        }
+        $value = (string) $value;
         // Replace all unicode spaces (including NBSP \xc2\xa0) and control chars with standard space
         $value = preg_replace('/[\pZ\pC]+/u', ' ', $value);
+
         return trim($value);
     }
+
     /**
      * Normalize dan uppercase.
      */
-    private function normalizeUpper(?string $value): string
+    private function normalizeUpper($value): string
     {
         return mb_strtoupper($this->normalize($value));
     }
+
     /**
      * Validasi Penyelenggara (enum: Eksternal/Internal).
      * Case-insensitive match, return format baku.

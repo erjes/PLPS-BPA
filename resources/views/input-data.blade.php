@@ -71,6 +71,7 @@
             </div>
         </div>
         <div class="modal-footer">
+            <button class="btn btn-primary" type="button" id="resumeChunkBtn" style="display:none"><i class="fas fa-redo"></i> Lanjutkan dari Baris Terakhir</button>
             <button class="btn btn-red" onclick="document.getElementById('genericErrorModal').style.display='none'">Tutup</button>
         </div>
     </div>

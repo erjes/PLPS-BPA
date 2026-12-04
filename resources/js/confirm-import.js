@@ -10,8 +10,64 @@ document.addEventListener('DOMContentLoaded', function() {
     const csrfToken = config.csrfToken || '';
     const inputDataUrl = config.inputDataUrl || '/';
 
+    const CHUNK_SIZE = 1000;
+    const MAX_CHUNK_RETRIES = 3;
+    const CHUNK_DELAY_MS = 100;
+
+    const resumeChunkBtn = document.getElementById('resumeChunkBtn');
+    let pendingResumeState = null;
+
+    if (resumeChunkBtn) {
+        resumeChunkBtn.addEventListener('click', () => {
+            if (!pendingResumeState) return;
+            const { path, offset, limit, totalRows } = pendingResumeState;
+            pendingResumeState = null;
+
+            const errorModal = document.getElementById('genericErrorModal');
+            const progressModal = document.getElementById('progressModal');
+            if (errorModal) errorModal.style.display = 'none';
+            if (progressModal) progressModal.style.display = 'flex';
+
+            importChunk(path, offset, limit, totalRows, 0);
+        });
+    }
+
+    function isRetryableError(err) {
+        if (!err) return true;
+        if (err.isNetworkError) return true;
+        if (typeof err.status === 'number') {
+            return err.status >= 500 || err.status === 408 || err.status === 429;
+        }
+        return false;
+    }
+
+    function parseErrorResponse(response, fallbackContext) {
+        const status = response.status;
+        const contentType = response.headers.get('content-type') || '';
+
+        if (contentType.includes('application/json')) {
+            return response.json()
+                .then(body => {
+                    const msg = body && typeof body.message === 'string' && body.message.trim() !== ''
+                        ? body.message.trim()
+                        : `Kesalahan Server (HTTP ${status}) ${fallbackContext}.`;
+                    throw { status, message: msg };
+                })
+                .catch(err => {
+                    if (err && typeof err.status === 'number') throw err;
+                    throw { status, message: `Kesalahan Server (HTTP ${status}) ${fallbackContext}.` };
+                });
+        }
+
+        return response.text().then(() => {
+            throw { status, message: `Kesalahan Server (HTTP ${status}) ${fallbackContext}. Silakan periksa log server untuk detail.` };
+        });
+    }
+
     confirmForm.addEventListener('submit', function(e) {
         e.preventDefault();
+
+        pendingResumeState = null;
 
         // Show Progress Modal
         const progressModal = document.getElementById('progressModal');
@@ -20,33 +76,36 @@ document.addEventListener('DOMContentLoaded', function() {
         const progressBar = document.getElementById('progressBar');
         const progressPercent = document.getElementById('progressPercent');
 
-        if(progressModal) progressModal.style.display = 'flex';
-        if(progressTitle) progressTitle.textContent = "Menyimpan ke Database...";
-        if(progressStatus) progressStatus.textContent = "Menyiapkan penyimpanan...";
-        if(progressBar) progressBar.style.width = "0%";
-        if(progressPercent) progressPercent.textContent = "0%";
+        if (progressModal) progressModal.style.display = 'flex';
+        if (progressTitle) progressTitle.textContent = 'Menyimpan ke Database...';
+        if (progressStatus) progressStatus.textContent = 'Menyiapkan penyimpanan...';
+        if (progressBar) progressBar.style.width = '0%';
+        if (progressPercent) progressPercent.textContent = '0%';
 
         // Start importing in chunks
-        const chunkSize = 1000;
-        importChunk(tempPath, 2, chunkSize, previewTotalRows);
+        importChunk(tempPath, 2, CHUNK_SIZE, previewTotalRows, 0);
     });
 
-    function importChunk(tempPath, offset, limit, totalRows) {
+    function importChunk(path, offset, limit, totalRows, retryCount) {
         const progressStatus = document.getElementById('progressStatus');
         const progressBar = document.getElementById('progressBar');
         const progressPercent = document.getElementById('progressPercent');
 
-        // Update status text
         const endRow = Math.min(offset + limit - 1, totalRows + 1);
-        if(progressStatus) progressStatus.textContent = `Menyimpan baris ${offset - 1} s/d ${endRow - 1} dari ${totalRows}...`;
+        const displayStart = offset - 1;
+        const displayEnd = endRow - 1;
 
-        // Calculate percentage
+        if (progressStatus) {
+            progressStatus.textContent = retryCount > 0
+                ? `Mencoba ulang penyimpanan baris ${displayStart} s/d ${displayEnd} dari ${totalRows} (percobaan ${retryCount}/${MAX_CHUNK_RETRIES})...`
+                : `Menyimpan baris ${displayStart} s/d ${displayEnd} dari ${totalRows}...`;
+        }
+
         const processed = offset - 2;
-        const percent = Math.floor((processed / totalRows) * 100);
-        if(progressBar) progressBar.style.width = `${percent}%`;
-        if(progressPercent) progressPercent.textContent = `${percent}%`;
+        const percent = totalRows > 0 ? Math.floor((processed / totalRows) * 100) : 0;
+        if (progressBar) progressBar.style.width = `${percent}%`;
+        if (progressPercent) progressPercent.textContent = `${percent}%`;
 
-        // Process chunk request
         fetch(processChunkRoute, {
             method: 'POST',
             headers: {
@@ -55,22 +114,21 @@ document.addEventListener('DOMContentLoaded', function() {
                 'X-CSRF-TOKEN': csrfToken
             },
             body: JSON.stringify({
-                temp_path: tempPath,
+                temp_path: path,
                 mode: 'import',
                 offset: offset,
                 limit: limit
             })
         })
+        .catch(networkErr => {
+            throw {
+                isNetworkError: true,
+                message: `Koneksi ke server terputus saat menyimpan baris ${offset} - ${endRow} (${networkErr.message || 'NetworkError'}).`
+            };
+        })
         .then(response => {
             if (!response.ok) {
-                const contentType = response.headers.get("content-type");
-                if (contentType && contentType.indexOf("application/json") !== -1) {
-                    return response.json().then(err => { throw err; });
-                } else {
-                    return response.text().then(text => {
-                        throw { message: `Kesalahan Server (${response.status}): Silakan periksa log server untuk detail.` };
-                    });
-                }
+                return parseErrorResponse(response, `saat menyimpan baris ${offset} - ${endRow}`);
             }
             return response.json();
         })
@@ -78,36 +136,58 @@ document.addEventListener('DOMContentLoaded', function() {
             if (data.success) {
                 const nextOffset = offset + limit;
                 if (nextOffset <= totalRows + 1) {
-                    // Process next chunk
-                    importChunk(tempPath, nextOffset, limit, totalRows);
+                    setTimeout(() => {
+                        importChunk(path, nextOffset, limit, totalRows, 0);
+                    }, CHUNK_DELAY_MS);
                 } else {
-                    // Done! Update progress to 100%
-                    if(progressBar) progressBar.style.width = "100%";
-                    if(progressPercent) progressPercent.textContent = "100%";
-                    
+                    if (progressBar) progressBar.style.width = '100%';
+                    if (progressPercent) progressPercent.textContent = '100%';
+
                     setTimeout(() => {
                         const modal = document.getElementById('progressModal');
-                        if(modal) modal.style.display = 'none';
-                        // Redirect back to input page with success message
+                        if (modal) modal.style.display = 'none';
                         window.location.href = inputDataUrl;
                     }, 400);
                 }
             } else {
-                throw { message: data.message || "Gagal menyimpan data." };
+                throw { status: 422, message: data.message || 'Gagal menyimpan data.' };
             }
         })
         .catch(err => {
+            if (isRetryableError(err) && retryCount < MAX_CHUNK_RETRIES) {
+                const nextAttempt = retryCount + 1;
+                const delayMs = 2000 * Math.pow(2, retryCount); // 2s, 4s, 8s
+                const delaySec = Math.round(delayMs / 1000);
+                if (progressStatus) {
+                    progressStatus.textContent = `Gangguan koneksi/server pada baris ${displayStart}–${displayEnd}. Mencoba ulang (${nextAttempt}/${MAX_CHUNK_RETRIES}) dalam ${delaySec} detik...`;
+                }
+
+                setTimeout(() => {
+                    importChunk(path, offset, limit, totalRows, nextAttempt);
+                }, delayMs);
+                return;
+            }
+
             const modal = document.getElementById('progressModal');
-            if(modal) modal.style.display = 'none';
-            showGenericError(err.message || `Terjadi kesalahan saat menyimpan baris ${offset} - ${endRow}.`);
+            if (modal) modal.style.display = 'none';
+
+            const canResume = isRetryableError(err);
+            if (canResume) {
+                pendingResumeState = { path, offset, limit, totalRows };
+            }
+            const msg = (err && err.message) ? err.message : `Terjadi kesalahan saat menyimpan baris ${offset} - ${endRow}.`;
+            showGenericError(msg, canResume);
         });
     }
 
-    function showGenericError(message) {
+    function showGenericError(message, showResume = false) {
         const errorContent = document.getElementById('genericErrorContent');
         const errorModal = document.getElementById('genericErrorModal');
-        if(errorContent) errorContent.textContent = message;
-        if(errorModal) errorModal.style.display = 'flex';
+        if (errorContent) errorContent.textContent = message;
+        if (resumeChunkBtn) {
+            resumeChunkBtn.style.display = showResume ? 'inline-flex' : 'none';
+        }
+        if (errorModal) errorModal.style.display = 'flex';
     }
 
     // Pagination Logic
@@ -133,32 +213,32 @@ document.addEventListener('DOMContentLoaded', function() {
         const tableTotal = document.getElementById('tableTotal');
         const pageText = document.getElementById('pageText');
 
-        if(tableShown) tableShown.textContent = Math.min(perPage, totalRows - start);
-        if(tableTotal) tableTotal.textContent = totalRows;
-        if(pageText) pageText.textContent = `${totalRows > 0 ? start + 1 : 0} - ${end} / ${totalRows}`;
+        if (tableShown) tableShown.textContent = Math.min(perPage, totalRows - start);
+        if (tableTotal) tableTotal.textContent = totalRows;
+        if (pageText) pageText.textContent = `${totalRows > 0 ? start + 1 : 0} - ${end} / ${totalRows}`;
 
         const prevBtn = document.getElementById('prevPageBtn');
         const nextBtn = document.getElementById('nextPageBtn');
 
         if (currentPage <= 1) {
-            if(prevBtn) {
+            if (prevBtn) {
                 prevBtn.disabled = true;
                 prevBtn.style.opacity = '0.5';
             }
         } else {
-            if(prevBtn) {
+            if (prevBtn) {
                 prevBtn.disabled = false;
                 prevBtn.style.opacity = '1';
             }
         }
 
         if (currentPage >= totalPages) {
-            if(nextBtn) {
+            if (nextBtn) {
                 nextBtn.disabled = true;
                 nextBtn.style.opacity = '0.5';
             }
         } else {
-            if(nextBtn) {
+            if (nextBtn) {
                 nextBtn.disabled = false;
                 nextBtn.style.opacity = '1';
             }
@@ -185,7 +265,7 @@ document.addEventListener('DOMContentLoaded', function() {
     closeBtns.forEach(btn => {
         btn.addEventListener('click', () => {
             const errorModal = document.getElementById('genericErrorModal');
-            if(errorModal) errorModal.style.display = 'none';
+            if (errorModal) errorModal.style.display = 'none';
         });
     });
 
